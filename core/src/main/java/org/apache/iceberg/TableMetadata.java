@@ -1745,15 +1745,15 @@ public class TableMetadata implements Serializable {
     }
 
     /**
-     * Replaces snapshot implementations in-place without touching refs, sequence numbers,
-     * or any other builder state. Used by inline manifest list loading to swap BaseSnapshot
-     * with InlineSnapshot while preserving all metadata invariants.
+     * Replaces snapshot implementations in-place without touching refs, sequence numbers, or any
+     * other builder state. Used by inline manifest list loading to swap BaseSnapshot with
+     * InlineSnapshot while preserving all metadata invariants.
      *
-     * <p>Sets {@code snapshotsReplaced} so {@link #hasChanges()} returns true; otherwise
-     * {@link #build()} would short-circuit to {@code return base} and discard the replacements,
-     * since replacing snapshot implementations doesn't add a {@code MetadataUpdate} to the
-     * changes log. It copies the snapshots it was sharing with the base first, as any change but
-     * an addition does.
+     * <p>Sets {@code snapshotsReplaced} so {@link #hasChanges()} returns true; otherwise {@link
+     * #build()} would short-circuit to {@code return base} and discard the replacements, since
+     * replacing snapshot implementations doesn't add a {@code MetadataUpdate} to the changes log.
+     * It copies the snapshots it was sharing with the base first, as any change but an addition
+     * does.
      */
     public Builder replaceSnapshots(Map<Long, Snapshot> replacements) {
       ownSnapshots();
