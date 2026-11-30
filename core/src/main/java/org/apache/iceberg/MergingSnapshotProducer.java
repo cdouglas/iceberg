@@ -60,6 +60,7 @@ import org.apache.iceberg.util.ManifestFileUtil;
 import org.apache.iceberg.util.Pair;
 import org.apache.iceberg.util.PartitionSet;
 import org.apache.iceberg.util.SnapshotUtil;
+import org.apache.iceberg.util.StructLikeWrapper;
 import org.apache.iceberg.util.Tasks;
 import org.apache.iceberg.util.ThreadPools;
 import org.slf4j.Logger;
@@ -343,27 +344,51 @@ abstract class MergingSnapshotProducer<ThisT> extends SnapshotProducer<ThisT> {
         : CommitFootprint.Scope.everything();
   }
 
-  private static CommitFootprint.Scope scope(Iterable<DataFile> files) {
-    List<Pair<Integer, StructLike>> partitions = Lists.newArrayList();
-    for (DataFile file : files) {
-      partitions.add(Pair.of(file.specId(), file.partition()));
+  private static CommitFootprint.Scope scope(
+      Map<Integer, PartitionSpec> specs, Iterable<DataFile> files) {
+    return CommitFootprint.Scope.partitions(
+        distinct(
+            specs, Iterables.transform(files, file -> Pair.of(file.specId(), file.partition()))));
+  }
+
+  /**
+   * Each of {@code partitions} once, in the order they first appear: a check of several files in
+   * one partition, or of a dynamic overwrite's partitions, which it drops once a file it adds,
+   * names the partition once. Partitions compare by value, as their spec's partition type has them;
+   * one of a spec {@code specs} lacks is kept as it is.
+   */
+  private static List<Pair<Integer, StructLike>> distinct(
+      Map<Integer, PartitionSpec> specs, Iterable<Pair<Integer, StructLike>> partitions) {
+    Set<Pair<Integer, StructLikeWrapper>> seen = Sets.newHashSet();
+    List<Pair<Integer, StructLike>> distinct = Lists.newArrayList();
+    for (Pair<Integer, StructLike> partition : partitions) {
+      PartitionSpec spec = specs.get(partition.first());
+      if (spec == null
+          || seen.add(
+              Pair.of(
+                  partition.first(),
+                  StructLikeWrapper.forType(spec.partitionType()).set(partition.second())))) {
+        distinct.add(partition);
+      }
     }
-    return CommitFootprint.Scope.partitions(partitions);
+    return distinct;
   }
 
   /**
    * Validated: its retry checks what this attempt's validation did (each validation helper records
    * its check), and deletes afresh the rows of the filter it deletes by and the partitions it
-   * drops, which commits since must not have added files to. Opaque if it validates its ancestry,
-   * appends a manifest that keeps its path, or had no parent: a validation may skip a table with no
-   * history, which its retry, on one that has some, would run.
+   * drops, which commits since must not have added files to; each check once, in the order it was
+   * first made (an overwrite that validates by the filter it deletes by would list the delete's two
+   * checks twice). Opaque if it validates its ancestry, appends a manifest that keeps its path, or
+   * had no parent: a validation may skip a table with no history, which its retry, on one that has
+   * some, would run.
    */
   @Override
   protected CommitFootprint footprint(TableMetadata base, Snapshot parent) {
     if (validatesAncestry() || appendsManifests() || parent == null) {
       return CommitFootprint.OPAQUE;
     }
-    List<CommitFootprint.Check> all = Lists.newArrayList(checks);
+    Set<CommitFootprint.Check> all = Sets.newLinkedHashSet(checks);
     if (deleteExpression != Expressions.alwaysFalse()) {
       all.add(
           CommitFootprint.Check.of(
@@ -373,11 +398,12 @@ abstract class MergingSnapshotProducer<ThisT> extends SnapshotProducer<ThisT> {
               CommitFootprint.Check.Kind.NO_DELETES_ADDED, scope(deleteExpression)));
     }
     if (!droppedPartitions.isEmpty()) {
-      CommitFootprint.Scope dropped = CommitFootprint.Scope.partitions(droppedPartitions);
+      CommitFootprint.Scope dropped =
+          CommitFootprint.Scope.partitions(distinct(base.specsById(), droppedPartitions));
       all.add(CommitFootprint.Check.of(CommitFootprint.Check.Kind.NO_DATA_ADDED, dropped));
       all.add(CommitFootprint.Check.of(CommitFootprint.Check.Kind.NO_DELETES_ADDED, dropped));
     }
-    return CommitFootprint.validated(all);
+    return CommitFootprint.validated(ImmutableList.copyOf(all));
   }
 
   /** Whether the commit appends a manifest that keeps its path (one that inherits its ids). */
@@ -591,7 +617,7 @@ abstract class MergingSnapshotProducer<ThisT> extends SnapshotProducer<ThisT> {
       Iterable<DataFile> dataFiles,
       boolean ignoreEqualityDeletes,
       Snapshot parent) {
-    check(CommitFootprint.Check.Kind.NO_DELETES_ADDED, scope(dataFiles));
+    check(CommitFootprint.Check.Kind.NO_DELETES_ADDED, scope(base.specsById(), dataFiles));
     // if there is no current table state, no files have been added
     if (parent == null || base.formatVersion() < 2) {
       return;
