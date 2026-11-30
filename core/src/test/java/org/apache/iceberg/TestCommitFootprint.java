@@ -38,6 +38,8 @@ public class TestCommitFootprint {
           Types.NestedField.optional(2, "data", Types.StringType.get()));
 
   private static final PartitionSpec SPEC = PartitionSpec.builderFor(SCHEMA).build();
+  private static final PartitionSpec BY_DATA =
+      PartitionSpec.builderFor(SCHEMA).identity("data").build();
 
   @TempDir Path dir;
 
@@ -51,14 +53,32 @@ public class TestCommitFootprint {
         .build();
   }
 
+  /** A data file of {@link #BY_DATA} in partition {@code data}. */
+  private DataFile newFile(String data) {
+    return DataFiles.builder(BY_DATA)
+        .withPath("/path/to/data-" + nextFile++ + ".parquet")
+        .withPartitionPath("data=" + data)
+        .withFileSizeInBytes(10)
+        .withRecordCount(1)
+        .build();
+  }
+
   /** The footprint of the snapshot {@code commit} commits to a table that inlines its lists. */
   private CommitFootprint footprint(int formatVersion, Consumer<Table> commit) {
+    return footprint(formatVersion, SPEC, commit);
+  }
+
+  /**
+   * The footprint of the snapshot {@code commit} commits to a table of {@code spec} that inlines
+   * its lists, after an append (of a file in partition {@code a}, if partitioned).
+   */
+  private CommitFootprint footprint(int formatVersion, PartitionSpec spec, Consumer<Table> commit) {
     File tableDir = dir.resolve("table-" + nextFile++).toFile();
     assertThat(tableDir.mkdir()).isTrue();
-    TestTables.TestTable table = TestTables.create(tableDir, "t", SCHEMA, SPEC, formatVersion);
+    TestTables.TestTable table = TestTables.create(tableDir, "t", SCHEMA, spec, formatVersion);
     try {
       Table inline = new BaseTable(new TestManifestListSink.CapturingOps(table.operations()), "t");
-      inline.newFastAppend().appendFile(newFile()).commit();
+      inline.newFastAppend().appendFile(spec.isPartitioned() ? newFile("a") : newFile()).commit();
       commit.accept(inline);
       Snapshot snapshot = inline.currentSnapshot();
       assertThat(snapshot).isInstanceOf(InlineSnapshot.class);
@@ -146,6 +166,82 @@ public class TestCommitFootprint {
             CommitFootprint.Check.Kind.NO_DATA_REMOVED,
             CommitFootprint.Check.Kind.NO_DATA_ADDED,
             CommitFootprint.Check.Kind.NO_DELETES_ADDED);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {2, 3})
+  public void anOverwriteThatValidatesTheFilterItDeletesByChecksEachOnce(int formatVersion) {
+    CommitFootprint footprint =
+        footprint(
+            formatVersion,
+            BY_DATA,
+            t ->
+                t.newOverwrite()
+                    .overwriteByRowFilter(Expressions.equal("data", "a"))
+                    .addFile(newFile("a"))
+                    .validateFromSnapshot(t.currentSnapshot().snapshotId())
+                    .conflictDetectionFilter(Expressions.equal("data", "a"))
+                    .validateNoConflictingData()
+                    .validateNoConflictingDeletes()
+                    .commit());
+    // the delete's checks are its validation's first two
+    assertThat(footprint.checks())
+        .extracting(CommitFootprint.Check::kind)
+        .containsExactly(
+            CommitFootprint.Check.Kind.NO_DATA_ADDED,
+            CommitFootprint.Check.Kind.NO_DELETES_ADDED,
+            CommitFootprint.Check.Kind.NO_DATA_REMOVED);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {2, 3})
+  public void aRewriteNamesEachPartitionOfItsFilesOnce(int formatVersion) {
+    DataFile a1 = newFile("a");
+    DataFile a2 = newFile("a");
+    DataFile b1 = newFile("b");
+    CommitFootprint footprint =
+        footprint(
+            formatVersion,
+            BY_DATA,
+            t -> {
+              t.newFastAppend().appendFile(a1).appendFile(a2).appendFile(b1).commit();
+              t.newRewrite()
+                  .validateFromSnapshot(t.currentSnapshot().snapshotId())
+                  .deleteFile(a1)
+                  .deleteFile(a2)
+                  .deleteFile(b1)
+                  .addFile(newFile("a"))
+                  .addFile(newFile("b"))
+                  .commit();
+            });
+    assertThat(footprint.checks()).hasSize(1);
+    CommitFootprint.Check check = footprint.checks().get(0);
+    assertThat(check.kind()).isEqualTo(CommitFootprint.Check.Kind.NO_DELETES_ADDED);
+    assertThat(check.scope().partitions())
+        .extracting(partition -> partition.second().get(0, String.class))
+        .containsExactly("a", "b");
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {2, 3})
+  public void aDynamicOverwriteNamesEachPartitionOnce(int formatVersion) {
+    CommitFootprint footprint =
+        footprint(
+            formatVersion,
+            BY_DATA,
+            t ->
+                t.newReplacePartitions()
+                    .addFile(newFile("a"))
+                    .addFile(newFile("a"))
+                    .addFile(newFile("b"))
+                    .commit());
+    assertThat(footprint.checks()).isNotEmpty();
+    assertThat(footprint.checks())
+        .allSatisfy(
+            check ->
+                assertThat(check.scope().partitions())
+                    .extracting(partition -> partition.second().get(0, String.class))
+                    .containsExactly("a", "b"));
   }
 
   @ParameterizedTest
