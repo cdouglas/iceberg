@@ -71,8 +71,10 @@ public class ListMetadataFiles extends ProcessFunction<Trigger, String> {
           .snapshots()
           .forEach(
               snapshot -> {
-                // Manifest lists
-                collector.collect(snapshot.manifestListLocation());
+                // Manifest lists (a snapshot without one names its manifests itself)
+                if (snapshot.manifestListLocation() != null) {
+                  collector.collect(snapshot.manifestListLocation());
+                }
                 // Snapshot JSONs
                 ReachableFileUtil.metadataFileLocations(table, false).forEach(collector::collect);
                 // Statistics files

@@ -20,13 +20,23 @@ package org.apache.iceberg.flink.maintenance.operator;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.List;
+import java.util.stream.Collectors;
 import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
 import org.apache.flink.streaming.util.ProcessFunctionTestHarnesses;
+import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.flink.maintenance.api.Trigger;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
+import org.apache.iceberg.util.JsonUtil;
 import org.junit.jupiter.api.Test;
 
 class TestListMetadataFiles extends OperatorTestBase {
@@ -68,6 +78,41 @@ class TestListMetadataFiles extends OperatorTestBase {
 
       List<String> tableMetadataFiles = testHarness.extractOutputValues();
       assertThat(tableMetadataFiles).hasSize(38);
+
+      assertThat(testHarness.getSideOutput(TaskResultAggregator.ERROR_STREAM)).isNull();
+    }
+  }
+
+  @Test
+  void testMetadataFilesWithSnapshotWithoutManifestList() throws Exception {
+    Table table = createTable(1, FileFormat.PARQUET);
+    insert(table, 1, "a");
+    List<String> manifests =
+        table.currentSnapshot().allManifests(table.io()).stream()
+            .map(ManifestFile::path)
+            .collect(Collectors.toList());
+
+    // A v1 snapshot may name its manifests itself, as snapshots written before manifest lists do
+    TableOperations ops = ((HasTableOperations) table).operations();
+    TableMetadata base = ops.current();
+    ObjectNode metadata = (ObjectNode) JsonUtil.mapper().readTree(TableMetadataParser.toJson(base));
+    ObjectNode snapshot = (ObjectNode) metadata.get("snapshots").get(0);
+    snapshot.remove("manifest-list");
+    ArrayNode paths = snapshot.putArray("manifests");
+    manifests.forEach(paths::add);
+    ops.commit(base, TableMetadataParser.fromJson(metadata));
+    table.refresh();
+    assertThat(table.currentSnapshot().manifestListLocation()).isNull();
+
+    try (OneInputStreamOperatorTestHarness<Trigger, String> testHarness =
+        ProcessFunctionTestHarnesses.forProcessFunction(
+            new ListMetadataFiles(OperatorTestBase.DUMMY_TABLE_NAME, 0, tableLoader()))) {
+      testHarness.open();
+
+      OperatorTestBase.trigger(testHarness);
+
+      List<String> tableMetadataFiles = testHarness.extractOutputValues();
+      assertThat(tableMetadataFiles).doesNotContainNull().containsAll(manifests);
 
       assertThat(testHarness.getSideOutput(TaskResultAggregator.ERROR_STREAM)).isNull();
     }
