@@ -19,8 +19,8 @@
 package org.apache.iceberg.gcp.gcs;
 
 import java.util.Base64;
+import java.util.zip.CRC32C;
 import java.util.zip.Checksum;
-import org.apache.commons.codec.digest.PureJavaCrc32C;
 import org.apache.iceberg.io.CAS;
 import org.apache.iceberg.io.FileChecksum;
 import org.apache.iceberg.relocated.com.google.common.primitives.Ints;
@@ -28,7 +28,7 @@ import org.apache.iceberg.relocated.com.google.common.primitives.Ints;
 class GCSChecksum implements FileChecksum, CAS {
 
   private long length = 0L;
-  private final Checksum crc32c = new PureJavaCrc32C();
+  private final Checksum crc32c = new CRC32C();
 
   @Override
   public long contentLength() {
