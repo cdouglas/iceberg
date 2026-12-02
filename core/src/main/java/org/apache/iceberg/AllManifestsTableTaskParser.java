@@ -107,6 +107,7 @@ class AllManifestsTableTaskParser {
         specsById,
         new BaseManifestListFile(manifestListLocation, manifestListKeyId),
         residualFilter,
-        referenceSnapshotId);
+        referenceSnapshotId,
+        true); // the task owns the FileIO loaded for it, and closes it once its rows are read
   }
 }

@@ -92,7 +92,8 @@ class ManifestEntriesTableTaskParser {
     Schema projection = SchemaParser.fromJson(JsonUtil.get(PROJECTION, jsonNode));
     Expression residualFilter = ExpressionParser.fromJson(JsonUtil.get(RESIDUAL, jsonNode));
 
+    // the task owns the FileIO loaded for it, and closes it once its rows are read
     return new BaseEntriesTable.ManifestReadTask(
-        dataTableSchema, fileIO, specsById, manifestFile, projection, residualFilter);
+        dataTableSchema, fileIO, specsById, manifestFile, projection, residualFilter, true);
   }
 }

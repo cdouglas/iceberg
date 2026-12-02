@@ -168,6 +168,7 @@ public class AllManifestsTable extends BaseMetadataTable {
     private final ManifestListFile manifestList;
     private final Expression residual;
     private final long referenceSnapshotId;
+    private final boolean ownsIO;
     private DataFile lazyDataFile = null;
 
     ManifestListReadTask(
@@ -178,6 +179,22 @@ public class AllManifestsTable extends BaseMetadataTable {
         ManifestListFile manifestList,
         Expression residual,
         long referenceSnapshotId) {
+      this(dataTableSchema, io, schema, specs, manifestList, residual, referenceSnapshotId, false);
+    }
+
+    /**
+     * A task that reads with {@code io}, which it closes once its rows are read if it owns it (a
+     * task rebuilt from JSON, whose parser loaded the FileIO for it alone).
+     */
+    ManifestListReadTask(
+        Schema dataTableSchema,
+        FileIO io,
+        Schema schema,
+        Map<Integer, PartitionSpec> specs,
+        ManifestListFile manifestList,
+        Expression residual,
+        long referenceSnapshotId,
+        boolean ownsIO) {
       this.dataTableSchema = dataTableSchema;
       this.io = io;
       this.schema = schema;
@@ -185,6 +202,7 @@ public class AllManifestsTable extends BaseMetadataTable {
       this.manifestList = manifestList;
       this.residual = residual;
       this.referenceSnapshotId = referenceSnapshotId;
+      this.ownsIO = ownsIO;
     }
 
     @Override
@@ -194,6 +212,10 @@ public class AllManifestsTable extends BaseMetadataTable {
 
     @Override
     public CloseableIterable<StructLike> rows() {
+      return ownsIO ? BaseMetadataTable.closingIO(readRows(), io) : readRows();
+    }
+
+    private CloseableIterable<StructLike> readRows() {
       try (CloseableIterable<ManifestFile> manifests =
           InternalData.read(FileFormat.AVRO, io.newInputFile(manifestList))
               .setRootType(GenericManifestFile.class)

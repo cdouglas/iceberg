@@ -133,6 +133,7 @@ abstract class BaseFilesTable extends BaseMetadataTable {
     private final ManifestFile manifest;
     private final Schema dataTableSchema;
     private final Schema projection;
+    private final boolean ownsIO;
 
     private ManifestReadTask(
         Table table, ManifestFile manifest, Schema projection, Expression filter) {
@@ -146,6 +147,21 @@ abstract class BaseFilesTable extends BaseMetadataTable {
         ManifestFile manifest,
         Schema projection,
         Expression filter) {
+      this(dataTableSchema, io, specsById, manifest, projection, filter, false);
+    }
+
+    /**
+     * A task that reads with {@code io}, which it closes once its rows are read if it owns it (a
+     * task rebuilt from JSON, whose parser loaded the FileIO for it alone).
+     */
+    ManifestReadTask(
+        Schema dataTableSchema,
+        FileIO io,
+        Map<Integer, PartitionSpec> specsById,
+        ManifestFile manifest,
+        Schema projection,
+        Expression filter,
+        boolean ownsIO) {
       super(
           DataFiles.fromManifest(manifest),
           null,
@@ -157,10 +173,15 @@ abstract class BaseFilesTable extends BaseMetadataTable {
       this.manifest = manifest;
       this.dataTableSchema = dataTableSchema;
       this.projection = projection;
+      this.ownsIO = ownsIO;
     }
 
     @Override
     public CloseableIterable<StructLike> rows() {
+      return ownsIO ? BaseMetadataTable.closingIO(readRows(), io) : readRows();
+    }
+
+    private CloseableIterable<StructLike> readRows() {
       Types.NestedField readableMetricsField = projection.findField(MetricsUtil.READABLE_METRICS);
 
       if (readableMetricsField == null) {

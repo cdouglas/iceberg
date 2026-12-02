@@ -93,7 +93,8 @@ class FilesTableTaskParser {
     Expression residualFilter = ExpressionParser.fromJson(JsonUtil.get(RESIDUAL, jsonNode));
     ManifestFile manifestFile = ManifestFileParser.fromJson(JsonUtil.get(MANIFEST, jsonNode));
 
+    // the task owns the FileIO loaded for it, and closes it once its rows are read
     return new BaseFilesTable.ManifestReadTask(
-        dataTableSchema, fileIO, specsById, manifestFile, projection, residualFilter);
+        dataTableSchema, fileIO, specsById, manifestFile, projection, residualFilter, true);
   }
 }
