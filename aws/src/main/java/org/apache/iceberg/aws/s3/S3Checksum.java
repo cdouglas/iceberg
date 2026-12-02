@@ -19,8 +19,8 @@
 package org.apache.iceberg.aws.s3;
 
 import java.util.Base64;
+import java.util.zip.CRC32C;
 import java.util.zip.Checksum;
-import org.apache.commons.codec.digest.PureJavaCrc32C;
 import org.apache.iceberg.io.AtomicOutputFile;
 import org.apache.iceberg.io.CAS;
 import org.apache.iceberg.io.FileChecksum;
@@ -38,7 +38,7 @@ public class S3Checksum implements FileChecksum, CAS {
     switch (strategy) {
       case CAS:
       case APPEND:
-        this.crc = new PureJavaCrc32C();
+        this.crc = new CRC32C();
         break;
       default:
         throw new IllegalArgumentException("Unsupported strategy: " + strategy);
