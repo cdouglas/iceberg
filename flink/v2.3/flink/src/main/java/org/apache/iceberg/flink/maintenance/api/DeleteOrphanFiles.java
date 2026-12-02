@@ -205,7 +205,9 @@ public class DeleteOrphanFiles {
 
     @Override
     DataStream<TaskResult> append(DataStream<Trigger> trigger) {
-      tableLoader().open();
+      if (!tableLoader().isOpen()) {
+        tableLoader().open();
+      }
 
       // Collect all data files
       SingleOutputStreamOperator<MetadataTablePlanner.SplitInfo> splits =

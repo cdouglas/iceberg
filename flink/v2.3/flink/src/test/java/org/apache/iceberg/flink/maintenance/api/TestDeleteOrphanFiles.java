@@ -40,6 +40,9 @@ import org.apache.flink.streaming.api.graph.StreamGraphGenerator;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.flink.OpenCountingCatalog;
+import org.apache.iceberg.flink.TableLoader;
+import org.apache.iceberg.flink.TestFixtures;
 import org.apache.iceberg.flink.maintenance.operator.MetricsReporterFactoryForTests;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
@@ -55,6 +58,31 @@ class TestDeleteOrphanFiles extends MaintenanceTaskTestBase {
     for (Path path : paths) {
       Files.write(path, "DUMMY".getBytes(StandardCharsets.UTF_8));
     }
+  }
+
+  @Test
+  void testAppendOnAnOpenLoaderLeavesNoCatalogOpen() throws Exception {
+    createTable();
+    String catalogName = OpenCountingCatalog.uniqueName();
+    try (TableLoader tableLoader =
+        OpenCountingCatalog.tableLoader(catalogName, warehouse(), TestFixtures.TABLE_IDENTIFIER)) {
+      // TableMaintenance appends each task with a loader it has opened, and closes it
+      tableLoader.open();
+      DeleteOrphanFiles.builder()
+          .minAge(Duration.ZERO)
+          .append(
+              infra.triggerStream(),
+              DUMMY_TABLE_NAME,
+              DUMMY_TASK_NAME,
+              0,
+              tableLoader,
+              UID_SUFFIX,
+              StreamGraphGenerator.DEFAULT_SLOT_SHARING_GROUP,
+              1)
+          .sinkTo(infra.sink());
+    }
+
+    assertThat(OpenCountingCatalog.open(catalogName)).isZero();
   }
 
   @Test

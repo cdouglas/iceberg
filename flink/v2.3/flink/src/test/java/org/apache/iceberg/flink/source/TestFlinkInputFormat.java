@@ -20,6 +20,7 @@ package org.apache.iceberg.flink.source;
 
 import static org.apache.iceberg.flink.SimpleDataUtil.SCHEMA;
 import static org.apache.iceberg.types.Types.NestedField.required;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assumptions.assumeThat;
 
@@ -41,6 +42,7 @@ import org.apache.iceberg.data.GenericAppenderHelper;
 import org.apache.iceberg.data.RandomGenericData;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.flink.FlinkSchemaUtil;
+import org.apache.iceberg.flink.OpenCountingCatalog;
 import org.apache.iceberg.flink.TestFixtures;
 import org.apache.iceberg.flink.TestHelpers;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
@@ -185,6 +187,22 @@ public class TestFlinkInputFormat extends TestFlinkSource {
     }
 
     TestHelpers.assertRows(result, expected);
+  }
+
+  @TestTemplate
+  public void testLeavesNoCatalogOpen() throws Exception {
+    CATALOG_EXTENSION.catalog().createTable(TestFixtures.TABLE_IDENTIFIER, SCHEMA);
+    String catalogName = OpenCountingCatalog.uniqueName();
+    FlinkInputFormat inputFormat =
+        FlinkSource.forRowData()
+            .tableLoader(
+                OpenCountingCatalog.tableLoader(
+                    catalogName, CATALOG_EXTENSION.warehouse(), TestFixtures.TABLE_IDENTIFIER))
+            .buildFormat();
+    assertThat(OpenCountingCatalog.open(catalogName)).isZero();
+
+    inputFormat.createInputSplits(1);
+    assertThat(OpenCountingCatalog.open(catalogName)).isZero();
   }
 
   @TestTemplate

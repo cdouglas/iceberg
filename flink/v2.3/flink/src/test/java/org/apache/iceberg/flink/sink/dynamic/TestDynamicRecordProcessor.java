@@ -20,7 +20,12 @@ package org.apache.iceberg.flink.sink.dynamic;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.nio.file.Path;
 import java.util.Collections;
+import java.util.Map;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
+import org.apache.flink.streaming.util.ProcessFunctionTestHarnesses;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.iceberg.DistributionMode;
@@ -28,10 +33,12 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.flink.OpenCountingCatalog;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class TestDynamicRecordProcessor {
 
@@ -49,6 +56,26 @@ class TestDynamicRecordProcessor {
 
   private static final TableIdentifier TABLE_IDENTIFIER = TableIdentifier.of("default", "table");
   private static final String BRANCH = SnapshotRef.MAIN_BRANCH;
+
+  @Test
+  void testClosesTheCatalogItLoads(@TempDir Path warehouse) throws Exception {
+    String catalogName = OpenCountingCatalog.uniqueName();
+    DynamicRecordProcessor<Integer> processor =
+        new DynamicRecordProcessor<>(
+            (element, out) -> {},
+            OpenCountingCatalog.loader(catalogName, "file:" + warehouse),
+            TableCreator.DEFAULT,
+            new FlinkDynamicSinkConf(Map.of(), new Configuration()),
+            Map.of(),
+            new Configuration());
+    try (OneInputStreamOperatorTestHarness<Integer, DynamicRecordInternal> testHarness =
+        ProcessFunctionTestHarnesses.forProcessFunction(processor)) {
+      // the harness is open
+      assertThat(OpenCountingCatalog.open(catalogName)).isEqualTo(1);
+    }
+
+    assertThat(OpenCountingCatalog.open(catalogName)).isZero();
+  }
 
   @Test
   void testForwardEligibleWhenNoEqualityFields() {

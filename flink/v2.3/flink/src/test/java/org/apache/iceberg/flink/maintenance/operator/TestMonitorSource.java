@@ -51,7 +51,9 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.data.GenericAppenderHelper;
 import org.apache.iceberg.data.RandomGenericData;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.flink.OpenCountingCatalog;
 import org.apache.iceberg.flink.TableLoader;
+import org.apache.iceberg.flink.TestFixtures;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
@@ -94,6 +96,56 @@ class TestMonitorSource extends OperatorTestBase {
     assertThat(iterator.next()).isEqualTo(expected);
     // Make sure that consecutive calls do not return the data again
     assertThat(iterator.next()).isEqualTo(EMPTY_EVENT);
+  }
+
+  @Test
+  void testTableChangeIteratorOpensItsCatalogWhenReadAndClosesIt() throws IOException {
+    createTable();
+    String catalogName = OpenCountingCatalog.uniqueName();
+    MonitorSource.TableChangeIterator iterator =
+        new MonitorSource.TableChangeIterator(
+            OpenCountingCatalog.tableLoader(
+                catalogName, warehouse(), TestFixtures.TABLE_IDENTIFIER),
+            null,
+            Long.MAX_VALUE);
+    assertThat(OpenCountingCatalog.open(catalogName)).isZero();
+
+    assertThat(iterator.next()).isEqualTo(EMPTY_EVENT);
+    assertThat(OpenCountingCatalog.open(catalogName)).isEqualTo(1);
+
+    iterator.close();
+    assertThat(OpenCountingCatalog.open(catalogName)).isZero();
+  }
+
+  @Test
+  void testSourceClosesTheCatalogsItLoads() throws Exception {
+    createTable();
+    String catalogName = OpenCountingCatalog.uniqueName();
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+    CollectingSink<TableChange> result = new CollectingSink<>();
+    env.fromSource(
+            new MonitorSource(
+                OpenCountingCatalog.tableLoader(
+                    catalogName, warehouse(), TestFixtures.TABLE_IDENTIFIER),
+                HIGH_RATE,
+                Long.MAX_VALUE),
+            WatermarkStrategy.noWatermarks(),
+            "TableChangeSource")
+        .forceNonParallel()
+        .sinkTo(result);
+
+    JobClient jobClient = null;
+    try {
+      jobClient = env.executeAsync("Table Change Source Close Test");
+      assertThat(result.poll(Duration.ofSeconds(5L))).isEqualTo(EMPTY_EVENT);
+      // the reader's iterator holds the only catalog open
+      assertThat(OpenCountingCatalog.open(catalogName)).isEqualTo(1);
+    } finally {
+      closeJobClient(jobClient);
+    }
+
+    Awaitility.await()
+        .untilAsserted(() -> assertThat(OpenCountingCatalog.open(catalogName)).isZero());
   }
 
   /**
@@ -310,6 +362,7 @@ class TestMonitorSource extends OperatorTestBase {
     insert(table, 1, "a");
 
     TableLoader tableLoader = tableLoader();
+    tableLoader.open();
 
     MonitorSource.TableChangeIterator iterator =
         new MonitorSource.TableChangeIterator(tableLoader, null, Long.MAX_VALUE);

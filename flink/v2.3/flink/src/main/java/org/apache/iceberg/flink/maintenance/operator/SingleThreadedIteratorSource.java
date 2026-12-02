@@ -18,7 +18,9 @@
  */
 package org.apache.iceberg.flink.maintenance.operator;
 
+import java.io.Closeable;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Collection;
 import java.util.Iterator;
 import org.apache.flink.annotation.Internal;
@@ -94,7 +96,41 @@ public abstract class SingleThreadedIteratorSource<T>
   public SourceReader<T, GlobalSplit<T>> createReader(SourceReaderContext readerContext)
       throws Exception {
     Preconditions.checkArgument(readerContext.getIndexOfSubtask() == 0, PARALLELISM_ERROR);
-    return new IteratorSourceReader<>(readerContext);
+    return new ClosingIteratorSourceReader<>(readerContext);
+  }
+
+  /** Reads the split's iterator, and closes it if it is {@link Closeable} when done with it. */
+  private static class ClosingIteratorSourceReader<T>
+      extends IteratorSourceReader<T, Iterator<T>, GlobalSplit<T>> {
+    ClosingIteratorSourceReader(SourceReaderContext context) {
+      super(context);
+    }
+
+    @Override
+    protected void finishSplit() {
+      Iterator<T> finished = iterator;
+      super.finishSplit();
+      closeIfCloseable(finished);
+    }
+
+    @Override
+    public void close() throws Exception {
+      try {
+        super.close();
+      } finally {
+        closeIfCloseable(iterator);
+      }
+    }
+
+    private static void closeIfCloseable(Iterator<?> iterator) {
+      if (iterator instanceof Closeable closeable) {
+        try {
+          closeable.close();
+        } catch (IOException e) {
+          throw new UncheckedIOException(e);
+        }
+      }
+    }
   }
 
   /** The single split of the {@link SingleThreadedIteratorSource}. */

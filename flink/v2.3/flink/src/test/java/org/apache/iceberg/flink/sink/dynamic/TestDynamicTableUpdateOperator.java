@@ -30,6 +30,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.flink.HadoopCatalogExtension;
+import org.apache.iceberg.flink.OpenCountingCatalog;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
@@ -56,6 +57,21 @@ class TestDynamicTableUpdateOperator {
       new Schema(
           Types.NestedField.required(1, "id", Types.IntegerType.get()),
           Types.NestedField.optional(2, "data", Types.StringType.get()));
+
+  @Test
+  void testClosesTheCatalogItLoads() throws Exception {
+    String catalogName = OpenCountingCatalog.uniqueName();
+    DynamicTableUpdateOperator operator =
+        new DynamicTableUpdateOperator(
+            OpenCountingCatalog.loader(catalogName, CATALOG_EXTENSION.warehouse()),
+            TableCreator.DEFAULT,
+            flinkDynamicSinkConfiguration(CASE_SENSITIVE, PRESERVE_COLUMNS));
+    operator.open(null);
+    assertThat(OpenCountingCatalog.open(catalogName)).isEqualTo(1);
+
+    operator.close();
+    assertThat(OpenCountingCatalog.open(catalogName)).isZero();
+  }
 
   @Test
   void testDynamicTableUpdateOperatorNewTable() throws Exception {

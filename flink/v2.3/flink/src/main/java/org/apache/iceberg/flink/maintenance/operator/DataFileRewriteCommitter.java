@@ -161,8 +161,12 @@ public class DataFileRewriteCommitter extends AbstractStreamOperator<Trigger>
 
   @Override
   public void close() throws IOException {
-    if (commitService != null) {
-      commitService.close();
+    try {
+      if (commitService != null) {
+        commitService.close();
+      }
+    } finally {
+      tableLoader.close();
     }
   }
 

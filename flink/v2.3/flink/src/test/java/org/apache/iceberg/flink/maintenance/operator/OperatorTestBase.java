@@ -373,6 +373,10 @@ public class OperatorTestBase {
     return CATALOG_EXTENSION.tableLoader();
   }
 
+  protected static String warehouse() {
+    return CATALOG_EXTENSION.warehouse();
+  }
+
   /**
    * Close the {@link JobClient} and wait for the job closure. If the savepointDir is specified, it
    * stops the job with a savepoint.

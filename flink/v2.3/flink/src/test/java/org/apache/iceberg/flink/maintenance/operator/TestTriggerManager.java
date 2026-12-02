@@ -36,7 +36,9 @@ import org.apache.flink.streaming.api.operators.KeyedProcessOperator;
 import org.apache.flink.streaming.util.KeyedOneInputStreamOperatorTestHarness;
 import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.flink.OpenCountingCatalog;
 import org.apache.iceberg.flink.TableLoader;
+import org.apache.iceberg.flink.TestFixtures;
 import org.apache.iceberg.flink.maintenance.api.Trigger;
 import org.apache.iceberg.flink.maintenance.api.TriggerLockFactory;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
@@ -64,6 +66,27 @@ class TestTriggerManager extends OperatorTestBase {
     this.lock = LOCK_FACTORY.createLock();
     this.recoveringLock = LOCK_FACTORY.createRecoveryLock();
     this.tableName = table.name();
+  }
+
+  @Test
+  void testConstructionLeavesNoCatalogOpen() throws Exception {
+    String catalogName = OpenCountingCatalog.uniqueName();
+    try (TableLoader tableLoader =
+        OpenCountingCatalog.tableLoader(catalogName, warehouse(), TestFixtures.TABLE_IDENTIFIER)) {
+      // TableMaintenance builds the trigger manager with a loader it has opened, and closes it
+      tableLoader.open();
+      new TriggerManager(
+          tableLoader,
+          LOCK_FACTORY,
+          Lists.newArrayList(TASKS),
+          Lists.newArrayList(
+              new TriggerEvaluator.Builder().commitCount(2).build(),
+              new TriggerEvaluator.Builder().commitCount(4).build()),
+          1L,
+          1L);
+    }
+
+    assertThat(OpenCountingCatalog.open(catalogName)).isZero();
   }
 
   @Test

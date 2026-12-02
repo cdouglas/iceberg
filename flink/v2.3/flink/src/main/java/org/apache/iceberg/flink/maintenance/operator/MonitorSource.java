@@ -18,6 +18,7 @@
  */
 package org.apache.iceberg.flink.maintenance.operator;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.util.Iterator;
 import org.apache.flink.annotation.Internal;
@@ -96,18 +97,21 @@ public class MonitorSource extends SingleThreadedIteratorSource<TableChange> {
     return new RateLimitedSourceReader<>(super.createReader(readerContext), rateLimiter);
   }
 
-  /** The Iterator which returns the latest changes on an Iceberg table. */
+  /**
+   * The Iterator which returns the latest changes on an Iceberg table. It opens its own copy of the
+   * table loader when first asked for changes, and closes it when closed.
+   */
   @VisibleForTesting
-  static class TableChangeIterator implements Iterator<TableChange> {
+  static class TableChangeIterator implements Iterator<TableChange>, Closeable {
     private Long lastSnapshotId;
     private final long maxReadBack;
-    private final Table table;
+    private final TableLoader tableLoader;
+    private Table table;
 
     TableChangeIterator(TableLoader tableLoader, Long lastSnapshotId, long maxReadBack) {
       this.lastSnapshotId = lastSnapshotId;
       this.maxReadBack = maxReadBack;
-      tableLoader.open();
-      this.table = tableLoader.loadTable();
+      this.tableLoader = tableLoader.clone();
     }
 
     @Override
@@ -117,6 +121,11 @@ public class MonitorSource extends SingleThreadedIteratorSource<TableChange> {
 
     @Override
     public TableChange next() {
+      if (table == null) {
+        tableLoader.open();
+        this.table = tableLoader.loadTable();
+      }
+
       try {
         table.refresh();
         Snapshot currentSnapshot = table.currentSnapshot();
@@ -147,6 +156,12 @@ public class MonitorSource extends SingleThreadedIteratorSource<TableChange> {
         LOG.warn("Failed to fetch table changes for {}", table, e);
         return TableChange.empty();
       }
+    }
+
+    @Override
+    public void close() throws IOException {
+      this.table = null;
+      tableLoader.close();
     }
 
     @Override

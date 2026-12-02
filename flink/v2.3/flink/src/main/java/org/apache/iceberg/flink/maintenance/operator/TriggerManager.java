@@ -19,6 +19,7 @@
 package org.apache.iceberg.flink.maintenance.operator;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.List;
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.api.common.functions.OpenContext;
@@ -111,8 +112,13 @@ public class TriggerManager extends KeyedProcessFunction<Boolean, TableChange, T
     Preconditions.checkArgument(
         lockCheckDelayMs > 0, "Minimum lock delay rate should be at least 1 ms.");
 
-    tableLoader.open();
-    this.tableName = tableLoader.loadTable().name();
+    try (TableLoader loader = tableLoader.clone()) {
+      loader.open();
+      this.tableName = loader.loadTable().name();
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+
     this.lockFactory = lockFactory;
     this.maintenanceTaskNames = maintenanceTaskNames;
     this.evaluators = evaluators;

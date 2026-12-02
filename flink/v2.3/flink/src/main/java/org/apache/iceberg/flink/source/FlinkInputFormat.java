@@ -19,6 +19,7 @@
 package org.apache.iceberg.flink.source;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.concurrent.ExecutorService;
 import org.apache.flink.api.common.io.DefaultInputSplitAssigner;
 import org.apache.flink.api.common.io.InputFormat;
@@ -62,9 +63,15 @@ public class FlinkInputFormat extends RichInputFormat<RowData, FlinkInputSplit> 
     this.encryption = encryption;
     this.context = context;
 
-    tableLoader.open();
-    Table table = tableLoader.loadTable();
-    if (table instanceof BaseMetadataTable) {
+    boolean metadataTable;
+    try (TableLoader loader = tableLoader.clone()) {
+      loader.open();
+      metadataTable = loader.loadTable() instanceof BaseMetadataTable;
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+
+    if (metadataTable) {
       this.rowDataReader = new DataTaskReader(context.project());
     } else {
       this.rowDataReader =

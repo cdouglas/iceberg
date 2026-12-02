@@ -34,11 +34,35 @@ import org.apache.iceberg.DataFile;
 import org.apache.iceberg.SnapshotChanges;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.flink.OpenCountingCatalog;
+import org.apache.iceberg.flink.TestFixtures;
 import org.apache.iceberg.flink.maintenance.api.Trigger;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
 import org.junit.jupiter.api.Test;
 
 class TestDataFileRewriteCommitter extends OperatorTestBase {
+
+  @Test
+  void testClosesTheCatalogItLoads() throws Exception {
+    createTable();
+    String catalogName = OpenCountingCatalog.uniqueName();
+    try (OneInputStreamOperatorTestHarness<DataFileRewriteRunner.ExecutedGroup, Trigger>
+        testHarness =
+            new OneInputStreamOperatorTestHarness<>(
+                new DataFileRewriteCommitter(
+                    OperatorTestBase.DUMMY_TABLE_NAME,
+                    OperatorTestBase.DUMMY_TABLE_NAME,
+                    0,
+                    OpenCountingCatalog.tableLoader(
+                        catalogName, warehouse(), TestFixtures.TABLE_IDENTIFIER),
+                    SnapshotRef.MAIN_BRANCH))) {
+      testHarness.open();
+      assertThat(OpenCountingCatalog.open(catalogName)).isEqualTo(1);
+    }
+
+    assertThat(OpenCountingCatalog.open(catalogName)).isZero();
+  }
+
   @Test
   void testUnpartitioned() throws Exception {
     Table table = createTable();

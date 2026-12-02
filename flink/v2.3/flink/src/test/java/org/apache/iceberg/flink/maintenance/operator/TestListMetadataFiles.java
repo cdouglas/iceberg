@@ -34,12 +34,31 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.flink.OpenCountingCatalog;
+import org.apache.iceberg.flink.TableLoader;
+import org.apache.iceberg.flink.TestFixtures;
 import org.apache.iceberg.flink.maintenance.api.Trigger;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.util.JsonUtil;
 import org.junit.jupiter.api.Test;
 
 class TestListMetadataFiles extends OperatorTestBase {
+
+  @Test
+  void testClosesTheCatalogItLoads() throws Exception {
+    createTable();
+    String catalogName = OpenCountingCatalog.uniqueName();
+    TableLoader tableLoader =
+        OpenCountingCatalog.tableLoader(catalogName, warehouse(), TestFixtures.TABLE_IDENTIFIER);
+    try (OneInputStreamOperatorTestHarness<Trigger, String> testHarness =
+        ProcessFunctionTestHarnesses.forProcessFunction(
+            new ListMetadataFiles(OperatorTestBase.DUMMY_TABLE_NAME, 0, tableLoader))) {
+      // the harness is open
+      assertThat(OpenCountingCatalog.open(catalogName)).isEqualTo(1);
+    }
+
+    assertThat(OpenCountingCatalog.open(catalogName)).isZero();
+  }
 
   @Test
   void testMetadataFilesWithTable() throws Exception {

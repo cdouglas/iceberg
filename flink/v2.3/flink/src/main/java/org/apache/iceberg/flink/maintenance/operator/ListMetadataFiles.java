@@ -93,4 +93,13 @@ public class ListMetadataFiles extends ProcessFunction<Trigger, String> {
       errorCounter.inc();
     }
   }
+
+  @Override
+  public void close() throws Exception {
+    try {
+      super.close();
+    } finally {
+      tableLoader.close();
+    }
+  }
 }

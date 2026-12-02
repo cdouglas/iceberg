@@ -50,6 +50,7 @@ import org.apache.iceberg.UpdateProperties;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.flink.HadoopCatalogExtension;
+import org.apache.iceberg.flink.OpenCountingCatalog;
 import org.apache.iceberg.flink.sink.CommitSummary;
 import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
@@ -142,6 +143,23 @@ class TestDynamicCommitter {
     Schema schema2 = new Schema(43);
     catalog.createTable(TableIdentifier.of(TABLE1), schema1);
     catalog.createTable(TableIdentifier.of(TABLE2), schema2);
+  }
+
+  @Test
+  void testClosesItsCatalog() throws Exception {
+    String catalogName = OpenCountingCatalog.uniqueName();
+    DynamicCommitter dynamicCommitter =
+        new DynamicCommitter(
+            OpenCountingCatalog.loader(catalogName, CATALOG_EXTENSION.warehouse()).loadCatalog(),
+            Maps.newHashMap(),
+            false,
+            1,
+            "sinkId",
+            new DynamicCommitterMetrics(new UnregisteredMetricsGroup()));
+    assertThat(OpenCountingCatalog.open(catalogName)).isEqualTo(1);
+
+    dynamicCommitter.close();
+    assertThat(OpenCountingCatalog.open(catalogName)).isZero();
   }
 
   @Test

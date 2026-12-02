@@ -36,6 +36,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.common.DynFields;
 import org.apache.iceberg.data.RegistryBasedFileWriterFactory;
 import org.apache.iceberg.flink.FlinkWriteOptions;
+import org.apache.iceberg.flink.OpenCountingCatalog;
 import org.apache.iceberg.flink.SimpleDataUtil;
 import org.apache.iceberg.flink.sink.TestFlinkIcebergSinkBase;
 import org.apache.iceberg.io.BaseTaskWriter;
@@ -50,6 +51,18 @@ class TestDynamicWriter extends TestFlinkIcebergSinkBase {
 
   private static final TableIdentifier TABLE1 = TableIdentifier.of("myTable1");
   private static final TableIdentifier TABLE2 = TableIdentifier.of("myTable2");
+
+  @Test
+  void testClosesItsCatalog() throws Exception {
+    String catalogName = OpenCountingCatalog.uniqueName();
+    DynamicWriter dynamicWriter =
+        createDynamicWriter(
+            OpenCountingCatalog.loader(catalogName, CATALOG_EXTENSION.warehouse()).loadCatalog());
+    assertThat(OpenCountingCatalog.open(catalogName)).isEqualTo(1);
+
+    dynamicWriter.close();
+    assertThat(OpenCountingCatalog.open(catalogName)).isZero();
+  }
 
   @Test
   void testDynamicWriter() throws Exception {

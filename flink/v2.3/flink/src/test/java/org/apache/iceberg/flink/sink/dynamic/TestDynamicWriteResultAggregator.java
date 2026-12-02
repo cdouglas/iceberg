@@ -36,6 +36,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.flink.HadoopCatalogExtension;
+import org.apache.iceberg.flink.OpenCountingCatalog;
 import org.apache.iceberg.flink.sink.DeltaManifests;
 import org.apache.iceberg.flink.sink.DeltaManifestsSerializer;
 import org.apache.iceberg.io.WriteResult;
@@ -57,6 +58,23 @@ class TestDynamicWriteResultAggregator {
           .withFileSizeInBytes(100)
           .withRecordCount(1)
           .build();
+
+  @Test
+  void testClosesTheCatalogItLoads() throws Exception {
+    String catalogName = OpenCountingCatalog.uniqueName();
+    DynamicWriteResultAggregator aggregator =
+        new DynamicWriteResultAggregator(
+            OpenCountingCatalog.loader(catalogName, CATALOG_EXTENSION.warehouse()),
+            cacheMaximumSize);
+    try (OneInputStreamOperatorTestHarness<
+            CommittableMessage<DynamicWriteResult>, CommittableMessage<DynamicCommittable>>
+        testHarness = new OneInputStreamOperatorTestHarness<>(aggregator)) {
+      testHarness.open();
+      assertThat(OpenCountingCatalog.open(catalogName)).isEqualTo(1);
+    }
+
+    assertThat(OpenCountingCatalog.open(catalogName)).isZero();
+  }
 
   @Test
   void testAggregatesWriteResultsForTwoTables() throws Exception {
