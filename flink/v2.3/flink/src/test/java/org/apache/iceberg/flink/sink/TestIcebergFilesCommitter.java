@@ -730,6 +730,94 @@ public class TestIcebergFilesCommitter extends TestBase {
   }
 
   @TestTemplate
+  public void testWritersEndingAroundACheckpointCommitEveryFile() throws Exception {
+    // A bounded job's writers each flush the files they hold as their input ends, all as
+    // END_INPUT_CHECKPOINT_ID, and a checkpoint may come between one writer's end and another's.
+    JobID jobId = new JobID();
+    OperatorID operatorId;
+    try (OneInputStreamOperatorTestHarness<FlinkWriteResult, Void> harness =
+        createStreamSink(jobId)) {
+      harness.setup();
+      harness.open();
+      operatorId = harness.getOperator().getOperatorID();
+
+      RowData first = SimpleDataUtil.createRowData(1, "ends-first");
+      RowData second = SimpleDataUtil.createRowData(2, "ends-second");
+      harness.processElement(
+          of(
+              IcebergStreamWriter.END_INPUT_CHECKPOINT_ID,
+              writeDataFile("data-first", ImmutableList.of(first))),
+          1);
+      harness.snapshot(1, 2);
+      harness.notifyOfCompletedCheckpoint(1);
+
+      harness.processElement(
+          of(
+              IcebergStreamWriter.END_INPUT_CHECKPOINT_ID,
+              writeDataFile("data-second", ImmutableList.of(second))),
+          3);
+      ((BoundedOneInput) harness.getOneInputOperator()).endInput();
+
+      SimpleDataUtil.assertTableRows(table, ImmutableList.of(first, second), branch);
+      assertMaxCommittedCheckpointId(
+          jobId, operatorId, IcebergStreamWriter.END_INPUT_CHECKPOINT_ID);
+      assertFlinkManifests(0);
+    }
+  }
+
+  @TestTemplate
+  public void testWritersEndingAroundAnUncompletedCheckpointCommitEveryFileOnRecovery()
+      throws Exception {
+    // As above, but the checkpoint that came between the writers' ends never completed: the job
+    // restores from it.
+    JobID jobId = new JobID();
+    OperatorID operatorId;
+    OperatorSubtaskState snapshot;
+    RowData first = SimpleDataUtil.createRowData(1, "ends-first");
+    RowData second = SimpleDataUtil.createRowData(2, "ends-second");
+    try (OneInputStreamOperatorTestHarness<FlinkWriteResult, Void> harness =
+        createStreamSink(jobId)) {
+      harness.setup();
+      harness.open();
+      operatorId = harness.getOperator().getOperatorID();
+
+      harness.processElement(
+          of(
+              IcebergStreamWriter.END_INPUT_CHECKPOINT_ID,
+              writeDataFile("data-first", ImmutableList.of(first))),
+          1);
+      snapshot = harness.snapshot(1, 2);
+      harness.processElement(
+          of(
+              IcebergStreamWriter.END_INPUT_CHECKPOINT_ID,
+              writeDataFile("data-second", ImmutableList.of(second))),
+          3);
+      SimpleDataUtil.assertTableRows(table, ImmutableList.of(), branch);
+    }
+
+    try (OneInputStreamOperatorTestHarness<FlinkWriteResult, Void> harness =
+        createStreamSink(jobId)) {
+      harness.getStreamConfig().setOperatorID(operatorId);
+      harness.setup();
+      harness.initializeState(snapshot);
+      harness.open();
+      // the first writer ended before the checkpoint, so it does not write its files again
+      SimpleDataUtil.assertTableRows(table, ImmutableList.of(first), branch);
+
+      // the second writer's input is read again from the checkpoint
+      harness.processElement(
+          of(
+              IcebergStreamWriter.END_INPUT_CHECKPOINT_ID,
+              writeDataFile("data-second-again", ImmutableList.of(second))),
+          4);
+      ((BoundedOneInput) harness.getOneInputOperator()).endInput();
+
+      SimpleDataUtil.assertTableRows(table, ImmutableList.of(first, second), branch);
+      assertFlinkManifests(0);
+    }
+  }
+
+  @TestTemplate
   public void testFlinkManifests() throws Exception {
     long timestamp = 0;
     final long checkpoint = 10;

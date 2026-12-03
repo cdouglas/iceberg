@@ -423,6 +423,20 @@ class IcebergFilesCommitter extends AbstractStreamOperator<Void>
   }
 
   private void writeToManifestUptoLatestCheckpoint(long checkpointId) throws IOException {
+    // A writer flushes the files it holds as its input ends, as END_INPUT_CHECKPOINT_ID. A
+    // checkpoint that snapshots them before this operator's own input ends stages them with itself,
+    // so that they are committed with it: staged as END_INPUT_CHECKPOINT_ID, they would be replaced
+    // by the files another writer flushes as its input ends after the checkpoint.
+    if (checkpointId != IcebergStreamWriter.END_INPUT_CHECKPOINT_ID) {
+      List<WriteResult> ended =
+          writeResultsSinceLastSnapshot.remove(IcebergStreamWriter.END_INPUT_CHECKPOINT_ID);
+      if (ended != null) {
+        writeResultsSinceLastSnapshot
+            .computeIfAbsent(checkpointId, k -> Lists.newArrayList())
+            .addAll(ended);
+      }
+    }
+
     if (!writeResultsSinceLastSnapshot.containsKey(checkpointId)) {
       dataFilesPerCheckpoint.put(checkpointId, EMPTY_MANIFEST_DATA);
     }
