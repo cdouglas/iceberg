@@ -163,12 +163,12 @@ public class AllManifestsTable extends BaseMetadataTable {
   static class ManifestListReadTask implements DataTask {
     private final Schema dataTableSchema;
     private final FileIO io;
+    private final RebuiltTaskIO rebuiltIO;
     private final Schema schema;
     private final Map<Integer, PartitionSpec> specs;
     private final ManifestListFile manifestList;
     private final Expression residual;
     private final long referenceSnapshotId;
-    private final boolean ownsIO;
     private DataFile lazyDataFile = null;
 
     ManifestListReadTask(
@@ -179,30 +179,41 @@ public class AllManifestsTable extends BaseMetadataTable {
         ManifestListFile manifestList,
         Expression residual,
         long referenceSnapshotId) {
-      this(dataTableSchema, io, schema, specs, manifestList, residual, referenceSnapshotId, false);
+      this(dataTableSchema, io, null, schema, specs, manifestList, residual, referenceSnapshotId);
     }
 
     /**
-     * A task that reads with {@code io}, which it closes once its rows are read if it owns it (a
-     * task rebuilt from JSON, whose parser loaded the FileIO for it alone).
+     * A task rebuilt from JSON, which loads a FileIO from {@code io} for each read of its rows, and
+     * to make its {@link #file()}.
      */
     ManifestListReadTask(
         Schema dataTableSchema,
-        FileIO io,
+        RebuiltTaskIO io,
         Schema schema,
         Map<Integer, PartitionSpec> specs,
         ManifestListFile manifestList,
         Expression residual,
-        long referenceSnapshotId,
-        boolean ownsIO) {
+        long referenceSnapshotId) {
+      this(dataTableSchema, null, io, schema, specs, manifestList, residual, referenceSnapshotId);
+    }
+
+    private ManifestListReadTask(
+        Schema dataTableSchema,
+        FileIO io,
+        RebuiltTaskIO rebuiltIO,
+        Schema schema,
+        Map<Integer, PartitionSpec> specs,
+        ManifestListFile manifestList,
+        Expression residual,
+        long referenceSnapshotId) {
       this.dataTableSchema = dataTableSchema;
       this.io = io;
+      this.rebuiltIO = rebuiltIO;
       this.schema = schema;
       this.specs = specs;
       this.manifestList = manifestList;
       this.residual = residual;
       this.referenceSnapshotId = referenceSnapshotId;
-      this.ownsIO = ownsIO;
     }
 
     @Override
@@ -212,12 +223,12 @@ public class AllManifestsTable extends BaseMetadataTable {
 
     @Override
     public CloseableIterable<StructLike> rows() {
-      return ownsIO ? BaseMetadataTable.closingIO(readRows(), io) : readRows();
+      return rebuiltIO != null ? rebuiltIO.rows(this::readRows) : readRows(io);
     }
 
-    private CloseableIterable<StructLike> readRows() {
+    private CloseableIterable<StructLike> readRows(FileIO fileIO) {
       try (CloseableIterable<ManifestFile> manifests =
-          InternalData.read(FileFormat.AVRO, io.newInputFile(manifestList))
+          InternalData.read(FileFormat.AVRO, fileIO.newInputFile(manifestList))
               .setRootType(GenericManifestFile.class)
               .setCustomType(
                   ManifestFile.PARTITION_SUMMARIES_ELEMENT_ID, GenericPartitionFieldSummary.class)
@@ -244,14 +255,18 @@ public class AllManifestsTable extends BaseMetadataTable {
     public DataFile file() {
       if (lazyDataFile == null) {
         this.lazyDataFile =
-            DataFiles.builder(PartitionSpec.unpartitioned())
-                .withInputFile(io.newInputFile(manifestList))
-                .withRecordCount(1)
-                .withFormat(FileFormat.AVRO)
-                .build();
+            rebuiltIO != null ? rebuiltIO.apply(this::manifestListFile) : manifestListFile(io);
       }
 
       return lazyDataFile;
+    }
+
+    private DataFile manifestListFile(FileIO fileIO) {
+      return DataFiles.builder(PartitionSpec.unpartitioned())
+          .withInputFile(fileIO.newInputFile(manifestList))
+          .withRecordCount(1)
+          .withFormat(FileFormat.AVRO)
+          .build();
     }
 
     @Override
@@ -290,8 +305,14 @@ public class AllManifestsTable extends BaseMetadataTable {
       return dataTableSchema;
     }
 
+    /** The table's FileIO, which a planned task reads with; null in a task rebuilt from JSON. */
     FileIO io() {
       return io;
+    }
+
+    /** What a task rebuilt from JSON loads a FileIO from for each use; null in a planned task. */
+    RebuiltTaskIO rebuiltIO() {
+      return rebuiltIO;
     }
 
     Map<Integer, PartitionSpec> specsById() {

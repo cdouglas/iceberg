@@ -24,8 +24,6 @@ import java.io.IOException;
 import java.util.Map;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.ExpressionParser;
-import org.apache.iceberg.io.FileIO;
-import org.apache.iceberg.io.FileIOParser;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.util.JsonUtil;
@@ -53,7 +51,7 @@ class FilesTableTaskParser {
     SchemaParser.toJson(task.projection(), generator);
 
     generator.writeFieldName(FILE_IO);
-    FileIOParser.toJson(task.io(), generator);
+    RebuiltTaskIO.toJson(task.io(), task.rebuiltIO(), generator);
 
     generator.writeArrayFieldStart(SPECS);
     for (PartitionSpec spec : task.specsById().values()) {
@@ -77,7 +75,7 @@ class FilesTableTaskParser {
     Schema dataTableSchema = SchemaParser.fromJson(JsonUtil.get(SCHEMA, jsonNode));
     Schema projection = SchemaParser.fromJson(JsonUtil.get(PROJECTION, jsonNode));
 
-    FileIO fileIO = FileIOParser.fromJson(JsonUtil.get(FILE_IO, jsonNode), null);
+    RebuiltTaskIO fileIO = new RebuiltTaskIO(JsonUtil.get(FILE_IO, jsonNode));
 
     JsonNode specsArray = JsonUtil.get(SPECS, jsonNode);
     Preconditions.checkArgument(
@@ -93,8 +91,8 @@ class FilesTableTaskParser {
     Expression residualFilter = ExpressionParser.fromJson(JsonUtil.get(RESIDUAL, jsonNode));
     ManifestFile manifestFile = ManifestFileParser.fromJson(JsonUtil.get(MANIFEST, jsonNode));
 
-    // the task owns the FileIO loaded for it, and closes it once its rows are read
+    // the task loads a FileIO for each read of its rows, and closes it with them
     return new BaseFilesTable.ManifestReadTask(
-        dataTableSchema, fileIO, specsById, manifestFile, projection, residualFilter, true);
+        dataTableSchema, fileIO, specsById, manifestFile, projection, residualFilter);
   }
 }

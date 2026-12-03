@@ -288,9 +288,9 @@ abstract class BaseEntriesTable extends BaseMetadataTable {
     private final Schema fileProjection;
     private final Schema dataTableSchema;
     private final FileIO io;
+    private final RebuiltTaskIO rebuiltIO;
     private final ManifestFile manifest;
     private final Map<Integer, PartitionSpec> specsById;
-    private final boolean ownsIO;
 
     private ManifestReadTask(
         Table table, ManifestFile manifest, Schema projection, Expression filter) {
@@ -304,21 +304,28 @@ abstract class BaseEntriesTable extends BaseMetadataTable {
         ManifestFile manifest,
         Schema projection,
         Expression filter) {
-      this(dataTableSchema, io, specsById, manifest, projection, filter, false);
+      this(dataTableSchema, io, null, specsById, manifest, projection, filter);
     }
 
-    /**
-     * A task that reads with {@code io}, which it closes once its rows are read if it owns it (a
-     * task rebuilt from JSON, whose parser loaded the FileIO for it alone).
-     */
+    /** A task rebuilt from JSON, which loads a FileIO from {@code io} for each read of its rows. */
     ManifestReadTask(
         Schema dataTableSchema,
-        FileIO io,
+        RebuiltTaskIO io,
         Map<Integer, PartitionSpec> specsById,
         ManifestFile manifest,
         Schema projection,
-        Expression filter,
-        boolean ownsIO) {
+        Expression filter) {
+      this(dataTableSchema, null, io, specsById, manifest, projection, filter);
+    }
+
+    private ManifestReadTask(
+        Schema dataTableSchema,
+        FileIO io,
+        RebuiltTaskIO rebuiltIO,
+        Map<Integer, PartitionSpec> specsById,
+        ManifestFile manifest,
+        Schema projection,
+        Expression filter) {
       super(
           DataFiles.fromManifest(manifest),
           null,
@@ -327,10 +334,10 @@ abstract class BaseEntriesTable extends BaseMetadataTable {
           ResidualEvaluator.unpartitioned(filter));
       this.projection = projection;
       this.io = io;
+      this.rebuiltIO = rebuiltIO;
       this.manifest = manifest;
       this.specsById = Maps.newHashMap(specsById);
       this.dataTableSchema = dataTableSchema;
-      this.ownsIO = ownsIO;
 
       Type fileProjectionType = projection.findType("data_file");
       this.fileProjection =
@@ -352,24 +359,24 @@ abstract class BaseEntriesTable extends BaseMetadataTable {
 
     @Override
     public CloseableIterable<StructLike> rows() {
-      return ownsIO ? BaseMetadataTable.closingIO(readRows(), io) : readRows();
+      return rebuiltIO != null ? rebuiltIO.rows(this::readRows) : readRows(io);
     }
 
-    private CloseableIterable<StructLike> readRows() {
+    private CloseableIterable<StructLike> readRows(FileIO fileIO) {
       Types.NestedField readableMetricsField = projection.findField(MetricsUtil.READABLE_METRICS);
 
       if (readableMetricsField == null) {
         StructProjection structProjection = structProjection(projection);
 
         return CloseableIterable.transform(
-            entries(fileProjection), entry -> structProjection.wrap((StructLike) entry));
+            entries(fileIO, fileProjection), entry -> structProjection.wrap((StructLike) entry));
       } else {
         Schema requiredFileProjection = requiredFileProjection();
         Schema actualProjection = removeReadableMetrics(projection, readableMetricsField);
         StructProjection structProjection = structProjection(actualProjection);
 
         return CloseableIterable.transform(
-            entries(requiredFileProjection),
+            entries(fileIO, requiredFileProjection),
             entry -> withReadableMetrics(structProjection, entry, readableMetricsField));
       }
     }
@@ -399,12 +406,15 @@ abstract class BaseEntriesTable extends BaseMetadataTable {
     }
 
     /**
+     * @param fileIO the FileIO to read the manifest with
      * @param fileStructProjection projection to apply on the 'data_files' struct
      * @return entries of this read task's manifest
      */
     private CloseableIterable<? extends ManifestEntry<? extends ContentFile<?>>> entries(
-        Schema fileStructProjection) {
-      return ManifestFiles.open(manifest, io, specsById).project(fileStructProjection).entries();
+        FileIO fileIO, Schema fileStructProjection) {
+      return ManifestFiles.open(manifest, fileIO, specsById)
+          .project(fileStructProjection)
+          .entries();
     }
 
     /**
@@ -442,8 +452,14 @@ abstract class BaseEntriesTable extends BaseMetadataTable {
       return ImmutableList.of(this); // don't split
     }
 
+    /** The table's FileIO, which a planned task reads with; null in a task rebuilt from JSON. */
     FileIO io() {
       return io;
+    }
+
+    /** What a task rebuilt from JSON loads a FileIO from for each read; null in a planned task. */
+    RebuiltTaskIO rebuiltIO() {
+      return rebuiltIO;
     }
 
     Map<Integer, PartitionSpec> specsById() {

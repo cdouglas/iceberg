@@ -18,18 +18,13 @@
  */
 package org.apache.iceberg;
 
-import java.io.Closeable;
-import java.io.IOException;
 import java.io.Serializable;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import org.apache.iceberg.encryption.EncryptionManager;
-import org.apache.iceberg.io.CloseableIterable;
-import org.apache.iceberg.io.CloseableIterator;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
@@ -238,54 +233,5 @@ public abstract class BaseMetadataTable extends BaseReadOnlyTable implements Ser
 
   final Object writeReplace() {
     return SerializableTable.copyOf(this);
-  }
-
-  /**
-   * Returns rows that close {@code io} once they, or an iterator of them, are closed.
-   *
-   * <p>A metadata table's task rebuilt from JSON reads with a FileIO that its parser loaded for it
-   * alone, which nothing else closes. A reader may close only the iterator it took, as Flink's
-   * does, so either closes the FileIO, once.
-   */
-  static <T> CloseableIterable<T> closingIO(CloseableIterable<T> rows, FileIO io) {
-    AtomicBoolean closed = new AtomicBoolean(false);
-    Closeable closeIO =
-        () -> {
-          if (closed.compareAndSet(false, true)) {
-            io.close();
-          }
-        };
-
-    return new CloseableIterable<>() {
-      @Override
-      public CloseableIterator<T> iterator() {
-        CloseableIterator<T> iterator = rows.iterator();
-        return new CloseableIterator<>() {
-          @Override
-          public boolean hasNext() {
-            return iterator.hasNext();
-          }
-
-          @Override
-          public T next() {
-            return iterator.next();
-          }
-
-          @Override
-          public void close() throws IOException {
-            try (closeIO) {
-              iterator.close();
-            }
-          }
-        };
-      }
-
-      @Override
-      public void close() throws IOException {
-        try (closeIO) {
-          rows.close();
-        }
-      }
-    };
   }
 }

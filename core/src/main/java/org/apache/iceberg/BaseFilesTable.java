@@ -129,11 +129,11 @@ abstract class BaseFilesTable extends BaseMetadataTable {
   static class ManifestReadTask extends BaseFileScanTask implements DataTask {
 
     private final FileIO io;
+    private final RebuiltTaskIO rebuiltIO;
     private final Map<Integer, PartitionSpec> specsById;
     private final ManifestFile manifest;
     private final Schema dataTableSchema;
     private final Schema projection;
-    private final boolean ownsIO;
 
     private ManifestReadTask(
         Table table, ManifestFile manifest, Schema projection, Expression filter) {
@@ -147,21 +147,28 @@ abstract class BaseFilesTable extends BaseMetadataTable {
         ManifestFile manifest,
         Schema projection,
         Expression filter) {
-      this(dataTableSchema, io, specsById, manifest, projection, filter, false);
+      this(dataTableSchema, io, null, specsById, manifest, projection, filter);
     }
 
-    /**
-     * A task that reads with {@code io}, which it closes once its rows are read if it owns it (a
-     * task rebuilt from JSON, whose parser loaded the FileIO for it alone).
-     */
+    /** A task rebuilt from JSON, which loads a FileIO from {@code io} for each read of its rows. */
     ManifestReadTask(
         Schema dataTableSchema,
-        FileIO io,
+        RebuiltTaskIO io,
         Map<Integer, PartitionSpec> specsById,
         ManifestFile manifest,
         Schema projection,
-        Expression filter,
-        boolean ownsIO) {
+        Expression filter) {
+      this(dataTableSchema, null, io, specsById, manifest, projection, filter);
+    }
+
+    private ManifestReadTask(
+        Schema dataTableSchema,
+        FileIO io,
+        RebuiltTaskIO rebuiltIO,
+        Map<Integer, PartitionSpec> specsById,
+        ManifestFile manifest,
+        Schema projection,
+        Expression filter) {
       super(
           DataFiles.fromManifest(manifest),
           null,
@@ -169,28 +176,28 @@ abstract class BaseFilesTable extends BaseMetadataTable {
           PartitionSpecParser.toJson(PartitionSpec.unpartitioned()),
           ResidualEvaluator.unpartitioned(filter));
       this.io = io;
+      this.rebuiltIO = rebuiltIO;
       this.specsById = Maps.newHashMap(specsById);
       this.manifest = manifest;
       this.dataTableSchema = dataTableSchema;
       this.projection = projection;
-      this.ownsIO = ownsIO;
     }
 
     @Override
     public CloseableIterable<StructLike> rows() {
-      return ownsIO ? BaseMetadataTable.closingIO(readRows(), io) : readRows();
+      return rebuiltIO != null ? rebuiltIO.rows(this::readRows) : readRows(io);
     }
 
-    private CloseableIterable<StructLike> readRows() {
+    private CloseableIterable<StructLike> readRows(FileIO fileIO) {
       Types.NestedField readableMetricsField = projection.findField(MetricsUtil.READABLE_METRICS);
 
       if (readableMetricsField == null) {
-        return CloseableIterable.transform(files(projection), file -> (StructLike) file);
+        return CloseableIterable.transform(files(fileIO, projection), file -> (StructLike) file);
       } else {
 
         Schema actualProjection = projectionForReadableMetrics(projection, readableMetricsField);
         return CloseableIterable.transform(
-            files(actualProjection), f -> withReadableMetrics(f, readableMetricsField));
+            files(fileIO, actualProjection), f -> withReadableMetrics(f, readableMetricsField));
       }
     }
 
@@ -201,8 +208,9 @@ abstract class BaseFilesTable extends BaseMetadataTable {
           + (long) manifest.existingFilesCount();
     }
 
-    private CloseableIterable<? extends ContentFile<?>> files(Schema fileProjection) {
-      return ManifestFiles.open(manifest, io, specsById).project(fileProjection);
+    private CloseableIterable<? extends ContentFile<?>> files(
+        FileIO fileIO, Schema fileProjection) {
+      return ManifestFiles.open(manifest, fileIO, specsById).project(fileProjection);
     }
 
     /**
@@ -257,8 +265,14 @@ abstract class BaseFilesTable extends BaseMetadataTable {
       return ImmutableList.of(this); // don't split
     }
 
+    /** The table's FileIO, which a planned task reads with; null in a task rebuilt from JSON. */
     FileIO io() {
       return io;
+    }
+
+    /** What a task rebuilt from JSON loads a FileIO from for each read; null in a planned task. */
+    RebuiltTaskIO rebuiltIO() {
+      return rebuiltIO;
     }
 
     Map<Integer, PartitionSpec> specsById() {

@@ -24,8 +24,6 @@ import java.io.IOException;
 import java.util.Map;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.ExpressionParser;
-import org.apache.iceberg.io.FileIO;
-import org.apache.iceberg.io.FileIOParser;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.util.JsonUtil;
@@ -52,7 +50,7 @@ class AllManifestsTableTaskParser {
     SchemaParser.toJson(task.dataTableSchema(), generator);
 
     generator.writeFieldName(FILE_IO);
-    FileIOParser.toJson(task.io(), generator);
+    RebuiltTaskIO.toJson(task.io(), task.rebuiltIO(), generator);
 
     generator.writeFieldName(SCHEMA);
     SchemaParser.toJson(task.schema(), generator);
@@ -81,7 +79,7 @@ class AllManifestsTableTaskParser {
         jsonNode.isObject(), "Invalid JSON node for manifest task: non-object (%s)", jsonNode);
 
     Schema dataTableSchema = SchemaParser.fromJson(JsonUtil.get(DATA_TABLE_SCHEMA, jsonNode));
-    FileIO fileIO = FileIOParser.fromJson(JsonUtil.get(FILE_IO, jsonNode), null);
+    RebuiltTaskIO fileIO = new RebuiltTaskIO(JsonUtil.get(FILE_IO, jsonNode));
     Schema schema = SchemaParser.fromJson(JsonUtil.get(SCHEMA, jsonNode));
 
     JsonNode specsArray = JsonUtil.get(SPECS, jsonNode);
@@ -107,7 +105,6 @@ class AllManifestsTableTaskParser {
         specsById,
         new BaseManifestListFile(manifestListLocation, manifestListKeyId),
         residualFilter,
-        referenceSnapshotId,
-        true); // the task owns the FileIO loaded for it, and closes it once its rows are read
+        referenceSnapshotId); // the task loads a FileIO for each use, and closes it after
   }
 }
