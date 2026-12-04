@@ -33,6 +33,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import org.apache.iceberg.encryption.EncryptionManager;
@@ -363,8 +364,9 @@ public class BaseTransaction implements Transaction {
     }
 
     // the commit succeeded. a rebuild may have reused files that an earlier attempt's commit
-    // replaced, so delete only those that the committed snapshots don't reference
-    cleanUpAfterCommit(snapshotIds(base));
+    // replaced, so delete only those that the committed snapshots don't reference. the table it
+    // committed over may load its snapshots lazily, so they are read inside the cleanup's handler
+    cleanUpAfterCommit(() -> snapshotIds(base));
     if (!expiryCleanupDeferred) {
       cleanUpExpiredSnapshots();
     }
@@ -520,14 +522,20 @@ public class BaseTransaction implements Transaction {
     }
 
     // the commit succeeded
-    cleanUpAfterCommit(startingSnapshots);
+    cleanUpAfterCommit(() -> startingSnapshots);
     if (!expiryCleanupDeferred) {
       cleanUpExpiredSnapshots();
     }
   }
 
-  private void cleanUpAfterCommit(Set<Long> startingSnapshots) {
+  /**
+   * Deletes the files the transaction's updates deleted that no snapshot it committed references. A
+   * failure, such as reading {@code startedWith}'s snapshots or the committed manifests, skips the
+   * cleanup: the commit stands.
+   */
+  private void cleanUpAfterCommit(Supplier<Set<Long>> startedWith) {
     try {
+      Set<Long> startingSnapshots = startedWith.get();
       // clean up the data files that were deleted by each operation. first, get the list of
       // committed manifests to ensure that no committed manifest is deleted.
       // A manifest could be deleted in one successful operation commit, but reused in another
