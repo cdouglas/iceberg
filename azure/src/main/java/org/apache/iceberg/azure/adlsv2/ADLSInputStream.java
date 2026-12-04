@@ -54,6 +54,10 @@ class ADLSInputStream extends SeekableInputStream implements RangeReadable {
   /** HTTP 416: a read's range starts at or past the end of the file. */
   private static final int RANGE_NOT_SATISFIABLE = 416;
 
+  /** The service's 409 for a read during which the file changed (the SDK names no constant). */
+  private static final BlobErrorCode MODIFIED_WHILE_READING =
+      BlobErrorCode.fromString("BlobModifiedWhileReading");
+
   // max skip size, if skip is larger, then the stream will be reopened at new position
   private static final int SKIP_SIZE = 1024 * 1024;
 
@@ -362,7 +366,9 @@ class ADLSInputStream extends SeekableInputStream implements RangeReadable {
   /**
    * A request that asked for a version fails as stale if another is live: the SDK reports the
    * precondition failure (412) itself on the request that opens a range, and as the cause of an
-   * IOException on one its stream sends for a later block.
+   * IOException on one its stream sends for a later block. A read the file changed under (an append
+   * landing as the service streams it: 409 BlobModifiedWhileReading) fails as stale too, whether or
+   * not it asked for a version, so that its reader reads again rather than fail.
    */
   private void throwStaleIfSuperseded(Throwable throwable) {
     DataLakeRequestConditions asked = version();
@@ -371,6 +377,26 @@ class ADLSInputStream extends SeekableInputStream implements RangeReadable {
           String.format("Version %s of %s is no longer the file's", asked.getIfMatch(), location),
           throwable instanceof Exception exception ? exception : null);
     }
+    if (isModifiedWhileReading(throwable)) {
+      throw new SupportsAtomicOperations.StaleReadException(
+          String.format("%s was modified while being read", location),
+          throwable instanceof Exception exception ? exception : null);
+    }
+  }
+
+  private static boolean isModifiedWhileReading(Throwable throwable) {
+    Throwable failure =
+        throwable instanceof IOException && throwable.getCause() != null
+            ? throwable.getCause()
+            : throwable;
+    if (failure instanceof BlobStorageException blobStorageException) {
+      return blobStorageException.getStatusCode() == 409
+          && MODIFIED_WHILE_READING.equals(blobStorageException.getErrorCode());
+    } else if (failure instanceof DataLakeStorageException dataLakeStorageException) {
+      return dataLakeStorageException.getStatusCode() == 409
+          && MODIFIED_WHILE_READING.toString().equals(dataLakeStorageException.getErrorCode());
+    }
+    return false;
   }
 
   private static void throwNotFoundIfNotPresent(Throwable throwable, String location) {
