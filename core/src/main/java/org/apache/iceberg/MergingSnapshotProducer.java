@@ -1000,6 +1000,9 @@ abstract class MergingSnapshotProducer<ThisT> extends SnapshotProducer<ThisT> {
             snapshot != null ? snapshot.dataManifests(ops().io()) : null);
     long minDataSequenceNumber =
         filtered.stream()
+            // a manifest without live files holds no data sequence number (its own is the commit's
+            // that wrote it) and is dropped below, unless this commit wrote it
+            .filter(manifest -> manifest.hasAddedFiles() || manifest.hasExistingFiles())
             .map(ManifestFile::minSequenceNumber)
             .filter(
                 seq ->

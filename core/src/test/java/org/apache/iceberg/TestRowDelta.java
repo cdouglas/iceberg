@@ -936,6 +936,41 @@ public class TestRowDelta extends TestBase {
   }
 
   @TestTemplate
+  public void testMergingCommitAfterFastAppendRemovesStaleDeleteFiles() {
+    commit(table, table.newRowDelta().addRows(FILE_A), branch);
+
+    // removes FILE_A and adds an equality delete that applies to no live row: the manifest that
+    // removed FILE_A has no live files, and its sequence number is this commit's, the delete's
+    commit(
+        table, table.newRowDelta().removeRows(FILE_A).addDeletes(FILE_A_EQUALITY_DELETES), branch);
+    Snapshot deltaSnap = latestSnapshot(table, branch);
+    assertThat(deltaSnap.sequenceNumber()).isEqualTo(2);
+    assertThat(deltaSnap.dataManifests(table.io())).hasSize(1);
+    assertThat(deltaSnap.dataManifests(table.io()).get(0).hasExistingFiles()).isFalse();
+    assertThat(deltaSnap.dataManifests(table.io()).get(0).hasAddedFiles()).isFalse();
+
+    // FastAppend keeps the manifest without live files
+    commit(table, table.newFastAppend().appendFile(FILE_B).appendFile(FILE_C), branch);
+    assertThat(latestSnapshot(table, branch).dataManifests(table.io())).hasSize(2);
+
+    // every live data file is newer than the delete, so a commit that reads the delete manifests
+    // (as removing a data file does) removes it, as it would without the FastAppend's manifests
+    commit(table, table.newDelete().deleteFile(FILE_C), branch);
+
+    Snapshot nextSnap = latestSnapshot(table, branch);
+    assertThat(nextSnap.sequenceNumber()).isEqualTo(4);
+    assertThat(nextSnap.summary()).containsEntry(SnapshotSummary.REMOVED_DELETE_FILES_PROP, "1");
+    assertThat(nextSnap.deleteManifests(table.io())).hasSize(1);
+    validateDeleteManifest(
+        nextSnap.deleteManifests(table.io()).get(0),
+        dataSeqs(2L),
+        fileSeqs(2L),
+        ids(nextSnap.snapshotId()),
+        files(FILE_A_EQUALITY_DELETES),
+        statuses(Status.DELETED));
+  }
+
+  @TestTemplate
   public void testValidateDataFilesExistWithConflictDetectionFilter() {
     // change the spec to be partitioned by data
     table
