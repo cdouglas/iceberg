@@ -23,6 +23,7 @@ import static org.apache.iceberg.PartitionSpec.unpartitioned;
 import static org.apache.iceberg.SortDirection.ASC;
 import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assumptions.assumeThat;
 
@@ -34,6 +35,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.iceberg.exceptions.AlreadyExistsException;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
+import org.apache.iceberg.exceptions.RuntimeIOException;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
@@ -412,6 +416,116 @@ public class TestReplaceTransaction extends TestBase {
 
     table.refresh();
     assertThat(table.currentSnapshot().snapshotId()).isEqualTo(first);
+  }
+
+  @TestTemplate
+  public void testReplaceThatCommittedStandsWhenItsTableCannotLoadItsSnapshots() {
+    // TestTables assigns sequential snapshot ids, which collide between the two writers
+    table.updateProperties().set("random-snapshot-ids", "true").commit();
+    table.newAppend().appendFile(FILE_A).commit();
+    table.newAppend().appendFile(FILE_B).commit();
+
+    // the replace's operations load the table lazily, as a REST catalog's refs mode loads it, and
+    // once the replace committed, its snapshots beyond its refs' cannot be read
+    boolean[] committed = {false};
+    TestTables.TestTableOperations stored = new TestTables.TestTableOperations("test", tableDir);
+    TableOperations lazy =
+        new TableOperations() {
+          private TableMetadata current = lazily(stored.current(), committed);
+
+          @Override
+          public TableMetadata current() {
+            return current;
+          }
+
+          @Override
+          public TableMetadata refresh() {
+            this.current = lazily(stored.refresh(), committed);
+            return current;
+          }
+
+          @Override
+          public void commit(TableMetadata base, TableMetadata metadata) {
+            if (base != current) {
+              throw new CommitFailedException("Cannot commit changes based on stale metadata");
+            }
+            // the table stored keeps its snapshots: only the replace's own loads are lazy
+            metadata.snapshots();
+            stored.commit(stored.current(), metadata);
+            committed[0] = true;
+          }
+
+          @Override
+          public FileIO io() {
+            return stored.io();
+          }
+
+          @Override
+          public String metadataFileLocation(String fileName) {
+            return stored.metadataFileLocation(fileName);
+          }
+
+          @Override
+          public LocationProvider locationProvider() {
+            return stored.locationProvider();
+          }
+
+          @Override
+          public long newSnapshotId() {
+            return stored.newSnapshotId();
+          }
+        };
+
+    java.util.function.UnaryOperator<TableMetadata> replacement =
+        base ->
+            base.buildReplacement(
+                table.schema(), table.spec(), SortOrder.unsorted(), base.location(), Map.of());
+    Transaction replace =
+        Transactions.replaceTableTransaction(
+            "test",
+            lazy,
+            replacement.apply(lazy.current()),
+            org.apache.iceberg.metrics.LoggingMetricsReporter.instance(),
+            replacement);
+    replace.newAppend().appendFile(FILE_C).commit();
+
+    // another writer commits, so the replace rebuilds its replacement on the table it refreshes
+    Table other = TestTables.load(tableDir, "test");
+    other.newAppend().appendFile(FILE_D).commit();
+    long concurrent = other.currentSnapshot().snapshotId();
+
+    // its commit stands: what it cleans up after cannot fail it
+    assertThatCode(replace::commitTransaction).doesNotThrowAnyException();
+    table.refresh();
+    validateSnapshot(null, table.currentSnapshot(), FILE_C);
+    assertThat(table.snapshot(concurrent)).isNotNull();
+  }
+
+  /**
+   * {@code loaded} with only its refs' snapshots, and the rest loaded when first asked for: read
+   * until {@code failing} says otherwise, then failing as a read of a store that cannot be reached.
+   */
+  private static TableMetadata lazily(TableMetadata loaded, boolean[] failing) {
+    if (loaded == null) {
+      return null;
+    }
+    TableMetadata refs =
+        TableMetadata.buildFrom(loaded)
+            .withMetadataLocation(loaded.metadataFileLocation())
+            .suppressHistoricalSnapshots()
+            .build();
+    return TableMetadata.buildFrom(refs)
+        .withMetadataLocation(refs.metadataFileLocation())
+        .setPreviousFileLocation(null)
+        .setSnapshotsSupplier(
+            () -> {
+              if (failing[0]) {
+                throw new RuntimeIOException("injected: snapshots unavailable");
+              }
+              return loaded.snapshots();
+            })
+        .discardChanges()
+        .build();
   }
 
   @TestTemplate
