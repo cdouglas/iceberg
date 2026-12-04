@@ -32,6 +32,7 @@ import static org.mockito.Mockito.when;
 
 import com.azure.core.http.HttpHeaders;
 import com.azure.core.http.HttpResponse;
+import com.azure.storage.blob.models.BlobStorageException;
 import com.azure.storage.file.datalake.DataLakeFileClient;
 import com.azure.storage.file.datalake.implementation.models.InternalDataLakeFileOpenInputStreamResult;
 import com.azure.storage.file.datalake.models.DataLakeRequestConditions;
@@ -310,6 +311,88 @@ class TestADLSInputStream {
             MetricsContext.nullMetrics())) {
       assertThatThrownBy(() -> in.read(new byte[2], 0, 2))
           .isInstanceOf(SupportsAtomicOperations.StaleReadException.class);
+    }
+  }
+
+  /**
+   * A read during which the file changed (an append landing as it streams: 409
+   * BlobModifiedWhileReading) fails as stale, so that its reader reads again, whether or not it
+   * asked for a version, and whether the SDK reports it as it opens a range or, for a later block,
+   * as an IOException's cause.
+   */
+  @Test
+  void testAReadTheFileChangedUnderFailsAsStale() throws IOException {
+    HttpResponse response = mock(HttpResponse.class);
+    lenient().when(response.getStatusCode()).thenReturn(409);
+    lenient()
+        .when(response.getHeaders())
+        .thenReturn(new HttpHeaders().set("x-ms-error-code", "BlobModifiedWhileReading"));
+    lenient()
+        .when(response.getHeaderValue("x-ms-error-code"))
+        .thenReturn("BlobModifiedWhileReading");
+    BlobStorageException modified =
+        new BlobStorageException("The blob has been modified while being read.", response, null);
+    assertThat(modified.getStatusCode()).isEqualTo(409);
+    assertThat(String.valueOf(modified.getErrorCode())).isEqualTo("BlobModifiedWhileReading");
+    DataLakeRequestConditions pinned = new DataLakeRequestConditions().setIfMatch("e1");
+    for (DataLakeRequestConditions version : Arrays.asList(null, pinned)) {
+      when(fileClient.openInputStream(any())).thenThrow(modified);
+      try (ADLSInputStream in =
+          new ADLSInputStream(
+              "abfs://container@account.dfs.core.windows.net/path/to/file",
+              fileClient,
+              10L,
+              mock(),
+              () -> version,
+              properties -> {},
+              MetricsContext.nullMetrics())) {
+        assertThatThrownBy(in::read)
+            .isInstanceOf(SupportsAtomicOperations.StaleReadException.class);
+        assertThatThrownBy(() -> in.readFully(0, new byte[2]))
+            .isInstanceOf(SupportsAtomicOperations.StaleReadException.class);
+      }
+
+      InputStream breaks = mock(InputStream.class);
+      when(breaks.read(any(byte[].class), anyInt(), anyInt())).thenThrow(new IOException(modified));
+      doReturn(result(breaks, 10, "e1")).when(fileClient).openInputStream(any());
+      try (ADLSInputStream in =
+          new ADLSInputStream(
+              "abfs://container@account.dfs.core.windows.net/path/to/file",
+              fileClient,
+              10L,
+              mock(),
+              () -> version,
+              properties -> {},
+              MetricsContext.nullMetrics())) {
+        assertThatThrownBy(() -> in.read(new byte[2], 0, 2))
+            .isInstanceOf(SupportsAtomicOperations.StaleReadException.class);
+      }
+    }
+  }
+
+  /** Another conflict (409) on a read is not a stale read: it fails as the SDK reported it. */
+  @Test
+  void testAnotherConflictOnAReadIsNotStale() {
+    HttpResponse response = mock(HttpResponse.class);
+    lenient().when(response.getStatusCode()).thenReturn(409);
+    lenient()
+        .when(response.getHeaders())
+        .thenReturn(new HttpHeaders().set("x-ms-error-code", "LeaseIdMissing"));
+    lenient().when(response.getHeaderValue("x-ms-error-code")).thenReturn("LeaseIdMissing");
+    BlobStorageException conflict = new BlobStorageException("a lease", response, null);
+    when(fileClient.openInputStream(any())).thenThrow(conflict);
+    try (ADLSInputStream in =
+        new ADLSInputStream(
+            "abfs://container@account.dfs.core.windows.net/path/to/file",
+            fileClient,
+            10L,
+            mock(),
+            () -> null,
+            properties -> {},
+            MetricsContext.nullMetrics())) {
+      assertThatThrownBy(in::read).isSameAs(conflict);
+    } catch (IOException e) {
+      throw new java.io.UncheckedIOException(e);
     }
   }
 
