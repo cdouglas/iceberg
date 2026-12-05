@@ -24,8 +24,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import org.apache.iceberg.AppendFiles;
+import org.apache.iceberg.BaseMetastoreCatalog;
 import org.apache.iceberg.BasePartitionStatisticsScan;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.BaseTransaction;
@@ -80,6 +82,7 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.metrics.MetricsReporter;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
+import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableSet;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
@@ -111,6 +114,17 @@ import org.apache.iceberg.view.ViewUtil;
  * Tables and views share names: a staged table or view keeps a name from the other, and dropping a
  * namespace counts its views. Replace transactions, {@code registerTable} and {@code registerView}
  * are not part of a catalog transaction and throw.
+ *
+ * <p>Names are checked against the origin's names as of one read ({@link CatalogNames}), taken when
+ * the transaction first needs them and kept until it ends, with its own changes applied: whether a
+ * create's name is free, the namespace of a create or rename exists, a namespace to drop is empty,
+ * and what {@code namespaceExists} and the listings answer. So staging many creates costs one read
+ * of the catalog, not one a name. Where those names would refuse an operation (a name taken, a
+ * namespace missing or not empty), the origin is asked again first, so the transaction refuses only
+ * what the origin would now; an operation they let through that another writer has since made
+ * impossible (a name taken since, a namespace dropped or filled since) fails at the commit, which
+ * checks every name where it takes effect. Loads ({@code loadTable}, {@code tableExists}, {@code
+ * loadView}, {@code viewExists}, {@code loadNamespaceMetadata}) read the origin as it is now.
  */
 public class BaseCatalogTransaction implements CatalogTransaction {
   private final Catalog origin;
@@ -131,17 +145,39 @@ public class BaseCatalogTransaction implements CatalogTransaction {
   private final List<ViewEntry> viewEntries = Lists.newArrayList();
   private final Map<TableIdentifier, ViewEntry> viewsByName = Maps.newHashMap();
   private final Set<TableIdentifier> viewsGone = Sets.newHashSet();
+  // the start names of the origin's tables the transaction loaded
+  private final Set<TableIdentifier> loadedNames = Sets.newHashSet();
+  // reads the origin's names, once, when the transaction first checks a name
+  private final Supplier<? extends CatalogNames> readNames;
+  private CatalogNames names = null;
   private boolean hasCommitted = false;
   private boolean hasFailed = false;
 
+  /**
+   * A transaction on {@code origin} whose name checks read its names as {@link
+   * CatalogNames#of(Catalog)} does: a namespace's existence and listings asked of the origin the
+   * first time the transaction needs each.
+   */
   public BaseCatalogTransaction(Catalog origin, IsolationLevel isolationLevel) {
+    this(origin, isolationLevel, () -> CatalogNames.of(origin));
+  }
+
+  /**
+   * A transaction on {@code origin} whose name checks read the origin's names from {@code names},
+   * once, the first time it checks one: for a catalog that reads all of its names more cheaply than
+   * a namespace at a time.
+   */
+  public BaseCatalogTransaction(
+      Catalog origin, IsolationLevel isolationLevel, Supplier<? extends CatalogNames> names) {
     Preconditions.checkArgument(null != origin, "Invalid origin catalog: null");
     Preconditions.checkArgument(null != isolationLevel, "Invalid isolation level: null");
     Preconditions.checkArgument(
         origin instanceof SupportsCatalogTransactions,
         "Origin catalog does not support catalog transactions");
+    Preconditions.checkArgument(null != names, "Invalid catalog names: null");
     this.origin = origin;
     this.isolationLevel = isolationLevel;
+    this.readNames = names;
   }
 
   /** A table the transaction touched. */
@@ -341,6 +377,8 @@ public class BaseCatalogTransaction implements CatalogTransaction {
     viewEntries.clear();
     viewsByName.clear();
     viewsGone.clear();
+    loadedNames.clear();
+    names = null;
   }
 
   @Override
@@ -416,7 +454,41 @@ public class BaseCatalogTransaction implements CatalogTransaction {
     entry = new Entry(name, opsFromTable(table).current(), table, null);
     entries.add(entry);
     byName.put(name, entry);
+    loadedNames.add(name);
     return entry;
+  }
+
+  /** The origin's names as of one read, read the first time the transaction needs them. */
+  private CatalogNames names() {
+    if (names == null) {
+      names = readNames.get();
+    }
+
+    return names;
+  }
+
+  /**
+   * Whether a table has {@code name} in this transaction: one it staged or loaded under the name,
+   * or one of the origin's it has not dropped or renamed away. The origin's is looked for in the
+   * transaction's names, and only if they have it loaded, which confirms it: a table another writer
+   * created since they were read is found where the commit takes effect, and one dropped since is
+   * not taken for one.
+   */
+  private boolean tableHas(TableIdentifier name) {
+    if (byName.containsKey(name)) {
+      return true;
+    }
+
+    return !gone.contains(name) && names().tableExists(name) && entry(name) != null;
+  }
+
+  /** As {@link #tableHas}, of a view. */
+  private boolean viewHas(TableIdentifier name) {
+    if (viewsByName.containsKey(name)) {
+      return true;
+    }
+
+    return !viewsGone.contains(name) && names().viewExists(name) && viewEntry(name) != null;
   }
 
   /**
@@ -463,26 +535,62 @@ public class BaseCatalogTransaction implements CatalogTransaction {
   }
 
   /**
-   * Whether {@code namespace} holds a view in this transaction: one it staged there, or one of the
-   * origin's it has not dropped or renamed away. A catalog that cannot list views has none.
+   * The views in {@code namespace} in this transaction: those it staged there, and the origin's it
+   * has not dropped or renamed away, as its names list them or, with {@code now}, as the origin
+   * lists them now.
+   *
+   * @throws UnsupportedOperationException if the origin cannot list views
    */
-  private boolean holdsViews(Namespace namespace) {
+  private List<TableIdentifier> viewsIn(Namespace namespace, boolean now) {
+    Set<TableIdentifier> listed = Sets.newLinkedHashSet();
+    if (!createdNamespaces.containsKey(namespace)) {
+      List<TableIdentifier> origins =
+          now ? listedNow(views()::listViews, namespace) : names().listViews(namespace);
+      for (TableIdentifier view : origins) {
+        if (!viewsGone.contains(view)) {
+          listed.add(view);
+        }
+      }
+    }
+
+    for (ViewEntry entry : viewsByName.values()) {
+      if (entry.name.namespace().equals(namespace)) {
+        listed.add(entry.name);
+      }
+    }
+
+    return Lists.newArrayList(listed);
+  }
+
+  /**
+   * Whether {@code namespace} holds a view in this transaction ({@link #viewsIn}). A catalog that
+   * cannot list views has none.
+   */
+  private boolean holdsViews(Namespace namespace, boolean now) {
     for (ViewEntry entry : viewsByName.values()) {
       if (entry.name.namespace().equals(namespace)) {
         return true;
       }
     }
 
-    if (!(origin instanceof ViewCatalog) || createdNamespaces.containsKey(namespace)) {
+    if (!(origin instanceof ViewCatalog)) {
       return false;
     }
 
     try {
-      return ((ViewCatalog) origin)
-          .listViews(namespace).stream().anyMatch(view -> !viewsGone.contains(view));
+      return !viewsIn(namespace, now).isEmpty();
     } catch (UnsupportedOperationException e) {
       // a catalog without views (JdbcCatalog on its V0 schema)
       return false;
+    }
+  }
+
+  /** What {@code list} lists of {@code namespace} now: nothing, if the origin no longer has it. */
+  private static <T> List<T> listedNow(Function<Namespace, List<T>> list, Namespace namespace) {
+    try {
+      return list.apply(namespace);
+    } catch (NoSuchNamespaceException e) {
+      return ImmutableList.of();
     }
   }
 
@@ -494,6 +602,9 @@ public class BaseCatalogTransaction implements CatalogTransaction {
   private class StagedViewOperations implements ViewOperations {
     private final TableIdentifier name;
     private ViewEntry entry;
+    // whether a builder's create is asking: the view is then looked for in the transaction's names
+    // first, and loaded only if they have it
+    private boolean creating = false;
 
     private StagedViewOperations(TableIdentifier name, ViewEntry entry) {
       this.name = name;
@@ -503,6 +614,12 @@ public class BaseCatalogTransaction implements CatalogTransaction {
     private ViewEntry resolve() {
       if (entry != null) {
         return entry.dropped ? null : entry;
+      }
+
+      if (creating && !viewHas(name)) {
+        // absent from the transaction's names: one another writer created since is found where
+        // the commit takes effect
+        return null;
       }
 
       return viewEntry(name);
@@ -543,7 +660,7 @@ public class BaseCatalogTransaction implements CatalogTransaction {
 
     private void stageCreate(ViewMetadata metadata) {
       checkNamespaceExists(name.namespace());
-      if (entry(name) != null) {
+      if (tableHas(name)) {
         throw new AlreadyExistsException("Table with same name already exists: %s", name);
       }
 
@@ -594,6 +711,10 @@ public class BaseCatalogTransaction implements CatalogTransaction {
     throw new UnsupportedOperationException("Catalog does not support namespaces: " + origin);
   }
 
+  /**
+   * Whether {@code namespace} exists in this transaction: one it created, or one of the origin's
+   * names it has not dropped.
+   */
   private boolean namespaceExists(Namespace namespace) {
     if (namespace.isEmpty() || !(origin instanceof SupportsNamespaces)) {
       return true;
@@ -603,13 +724,110 @@ public class BaseCatalogTransaction implements CatalogTransaction {
       return true;
     }
 
+    return !droppedNamespaces.contains(namespace) && names().namespaceExists(namespace);
+  }
+
+  /**
+   * Whether the origin has {@code namespace} now, and the transaction has not dropped it: asked
+   * before the transaction refuses an operation because its names lack the namespace.
+   */
+  private boolean originHasNamespaceNow(Namespace namespace) {
     return !droppedNamespaces.contains(namespace) && namespaces().namespaceExists(namespace);
   }
 
-  private void checkNamespaceExists(Namespace namespace) {
+  /**
+   * Whether {@code namespace} exists in this transaction, confirmed by the origin now where only
+   * the transaction's names say so: asked before the transaction refuses an operation because the
+   * namespace exists.
+   */
+  private boolean namespaceExistsNow(Namespace namespace) {
     if (!namespaceExists(namespace)) {
-      throw new NoSuchNamespaceException("Namespace does not exist: %s", namespace);
+      return false;
     }
+
+    return namespace.isEmpty()
+        || !(origin instanceof SupportsNamespaces)
+        || createdNamespaces.containsKey(namespace)
+        || namespaces().namespaceExists(namespace);
+  }
+
+  /**
+   * Checks that {@code namespace} exists in this transaction, or, where its names lack it, in the
+   * origin now; returns whether its names have it, so that what it holds is listed from where it
+   * was found.
+   *
+   * @throws NoSuchNamespaceException if it exists in neither
+   */
+  private boolean checkNamespaceExists(Namespace namespace) {
+    if (namespaceExists(namespace)) {
+      return true;
+    }
+
+    if (originHasNamespaceNow(namespace)) {
+      return false;
+    }
+
+    throw new NoSuchNamespaceException("Namespace does not exist: %s", namespace);
+  }
+
+  /**
+   * The tables in {@code namespace} in this transaction: those it staged or loaded there, and the
+   * origin's it has not dropped or renamed away, as its names list them or, with {@code now}, as
+   * the origin lists them now.
+   */
+  private List<TableIdentifier> tablesIn(Namespace namespace, boolean now) {
+    Set<TableIdentifier> tables = Sets.newLinkedHashSet();
+    if (!createdNamespaces.containsKey(namespace)) {
+      List<TableIdentifier> origins =
+          now ? listedNow(origin::listTables, namespace) : names().listTables(namespace);
+      for (TableIdentifier table : origins) {
+        if (!gone.contains(table)) {
+          tables.add(table);
+        }
+      }
+    }
+
+    for (Entry entry : byName.values()) {
+      if (entry.name.namespace().equals(namespace)) {
+        tables.add(entry.name);
+      }
+    }
+
+    return Lists.newArrayList(tables);
+  }
+
+  /** As {@link #tablesIn}, of the namespaces directly in {@code namespace}. */
+  private List<Namespace> namespacesIn(Namespace namespace, boolean now) {
+    Set<Namespace> children = Sets.newLinkedHashSet();
+    if (!createdNamespaces.containsKey(namespace)) {
+      List<Namespace> origins =
+          now
+              ? listedNow(namespaces()::listNamespaces, namespace)
+              : names().listNamespaces(namespace);
+      for (Namespace child : origins) {
+        if (!droppedNamespaces.contains(child)) {
+          children.add(child);
+        }
+      }
+    }
+
+    for (Namespace created : createdNamespaces.keySet()) {
+      if (created.length() == namespace.length() + 1 && isPrefix(namespace, created)) {
+        children.add(created);
+      }
+    }
+
+    return Lists.newArrayList(children);
+  }
+
+  /**
+   * Whether {@code namespace} holds a table, view or namespace in this transaction, as its names
+   * list them or, with {@code now}, as the origin lists them now.
+   */
+  private boolean holdsAnything(Namespace namespace, boolean now) {
+    return !tablesIn(namespace, now).isEmpty()
+        || !namespacesIn(namespace, now).isEmpty()
+        || holdsViews(namespace, now);
   }
 
   public class AsTransactionalCatalog implements Catalog, SupportsNamespaces {
@@ -670,23 +888,7 @@ public class BaseCatalogTransaction implements CatalogTransaction {
 
     @Override
     public List<TableIdentifier> listTables(Namespace namespace) {
-      checkNamespaceExists(namespace);
-      Set<TableIdentifier> tables = Sets.newLinkedHashSet();
-      if (!createdNamespaces.containsKey(namespace)) {
-        for (TableIdentifier table : origin.listTables(namespace)) {
-          if (!gone.contains(table)) {
-            tables.add(table);
-          }
-        }
-      }
-
-      for (Entry entry : byName.values()) {
-        if (entry.name.namespace().equals(namespace)) {
-          tables.add(entry.name);
-        }
-      }
-
-      return Lists.newArrayList(tables);
+      return tablesIn(namespace, !checkNamespaceExists(namespace));
     }
 
     @Override
@@ -710,7 +912,7 @@ public class BaseCatalogTransaction implements CatalogTransaction {
         throw new NoSuchTableException("Cannot rename %s to %s. Table does not exist", from, to);
       }
 
-      if (entry(to) != null) {
+      if (tableHas(to)) {
         throw new AlreadyExistsException("Cannot rename %s to %s. Table already exists", from, to);
       }
 
@@ -741,7 +943,7 @@ public class BaseCatalogTransaction implements CatalogTransaction {
     @Override
     public void createNamespace(Namespace namespace, Map<String, String> metadata) {
       namespaces();
-      if (namespaceExists(namespace)) {
+      if (namespaceExistsNow(namespace)) {
         throw new AlreadyExistsException("Namespace already exists: %s", namespace);
       }
 
@@ -756,23 +958,8 @@ public class BaseCatalogTransaction implements CatalogTransaction {
 
     @Override
     public List<Namespace> listNamespaces(Namespace namespace) {
-      checkNamespaceExists(namespace);
-      Set<Namespace> children = Sets.newLinkedHashSet();
-      if (!createdNamespaces.containsKey(namespace)) {
-        for (Namespace child : namespaces().listNamespaces(namespace)) {
-          if (!droppedNamespaces.contains(child)) {
-            children.add(child);
-          }
-        }
-      }
-
-      for (Namespace created : createdNamespaces.keySet()) {
-        if (created.length() == namespace.length() + 1 && isPrefix(namespace, created)) {
-          children.add(created);
-        }
-      }
-
-      return Lists.newArrayList(children);
+      namespaces();
+      return namespacesIn(namespace, !checkNamespaceExists(namespace));
     }
 
     @Override
@@ -789,13 +976,15 @@ public class BaseCatalogTransaction implements CatalogTransaction {
 
     @Override
     public boolean dropNamespace(Namespace namespace) {
-      if (!namespaceExists(namespace)) {
+      namespaces();
+      boolean named = namespaceExists(namespace);
+      if (!named && !originHasNamespaceNow(namespace)) {
         return false;
       }
 
-      if (!listTables(namespace).isEmpty()
-          || !listNamespaces(namespace).isEmpty()
-          || holdsViews(namespace)) {
+      // not empty as the transaction's names have it, and, if they do have it, as the origin has
+      // it now
+      if (holdsAnything(namespace, !named) && (!named || holdsAnything(namespace, true))) {
         throw new NamespaceNotEmptyException("Namespace %s is not empty", namespace);
       }
 
@@ -859,24 +1048,8 @@ public class BaseCatalogTransaction implements CatalogTransaction {
 
     @Override
     public List<TableIdentifier> listViews(Namespace namespace) {
-      ViewCatalog views = views();
-      checkNamespaceExists(namespace);
-      Set<TableIdentifier> listed = Sets.newLinkedHashSet();
-      if (!createdNamespaces.containsKey(namespace)) {
-        for (TableIdentifier view : views.listViews(namespace)) {
-          if (!viewsGone.contains(view)) {
-            listed.add(view);
-          }
-        }
-      }
-
-      for (ViewEntry entry : viewsByName.values()) {
-        if (entry.name.namespace().equals(namespace)) {
-          listed.add(entry.name);
-        }
-      }
-
-      return Lists.newArrayList(listed);
+      views();
+      return viewsIn(namespace, !checkNamespaceExists(namespace));
     }
 
     @Override
@@ -903,8 +1076,9 @@ public class BaseCatalogTransaction implements CatalogTransaction {
             "Cannot create or replace a view in a catalog transaction of " + origin);
       }
 
-      return ((BaseMetastoreViewCatalog) views)
-          .buildView(identifier, new StagedViewOperations(identifier, null));
+      StagedViewOperations ops = new StagedViewOperations(identifier, null);
+      return new StagedViewBuilder(
+          ((BaseMetastoreViewCatalog) views).buildView(identifier, ops), ops);
     }
 
     @Override
@@ -927,11 +1101,11 @@ public class BaseCatalogTransaction implements CatalogTransaction {
         throw new NoSuchViewException("Cannot rename %s to %s. View does not exist", from, to);
       }
 
-      if (entry(to) != null) {
+      if (tableHas(to)) {
         throw new AlreadyExistsException("Cannot rename %s to %s. Table already exists", from, to);
       }
 
-      if (viewEntry(to) != null) {
+      if (viewHas(to)) {
         throw new AlreadyExistsException("Cannot rename %s to %s. View already exists", from, to);
       }
 
@@ -945,6 +1119,83 @@ public class BaseCatalogTransaction implements CatalogTransaction {
     @Override
     public View registerView(TableIdentifier identifier, String metadataFileLocation) {
       throw new UnsupportedOperationException("Cannot register a view in a catalog transaction");
+    }
+  }
+
+  /**
+   * The origin's builder of a view staged in this transaction ({@link
+   * BaseMetastoreViewCatalog#buildView(TableIdentifier, ViewOperations)}), whose create looks for
+   * the view's name in the transaction's names rather than loading it.
+   */
+  private static class StagedViewBuilder implements ViewBuilder {
+    private final ViewBuilder delegate;
+    private final StagedViewOperations ops;
+
+    private StagedViewBuilder(ViewBuilder delegate, StagedViewOperations ops) {
+      this.delegate = delegate;
+      this.ops = ops;
+    }
+
+    @Override
+    public ViewBuilder withSchema(Schema schema) {
+      delegate.withSchema(schema);
+      return this;
+    }
+
+    @Override
+    public ViewBuilder withQuery(String dialect, String sql) {
+      delegate.withQuery(dialect, sql);
+      return this;
+    }
+
+    @Override
+    public ViewBuilder withDefaultCatalog(String catalog) {
+      delegate.withDefaultCatalog(catalog);
+      return this;
+    }
+
+    @Override
+    public ViewBuilder withDefaultNamespace(Namespace namespace) {
+      delegate.withDefaultNamespace(namespace);
+      return this;
+    }
+
+    @Override
+    public ViewBuilder withProperties(Map<String, String> properties) {
+      delegate.withProperties(properties);
+      return this;
+    }
+
+    @Override
+    public ViewBuilder withProperty(String key, String value) {
+      delegate.withProperty(key, value);
+      return this;
+    }
+
+    @Override
+    public ViewBuilder withLocation(String location) {
+      delegate.withLocation(location);
+      return this;
+    }
+
+    @Override
+    public View create() {
+      ops.creating = true;
+      try {
+        return delegate.create();
+      } finally {
+        ops.creating = false;
+      }
+    }
+
+    @Override
+    public View replace() {
+      return delegate.replace();
+    }
+
+    @Override
+    public View createOrReplace() {
+      return delegate.createOrReplace();
     }
   }
 
@@ -1019,7 +1270,7 @@ public class BaseCatalogTransaction implements CatalogTransaction {
     }
 
     private Entry stage() {
-      if (entry(identifier) != null) {
+      if (tableHas(identifier)) {
         throw new AlreadyExistsException("Table already exists: %s", identifier);
       }
 
@@ -1028,8 +1279,17 @@ public class BaseCatalogTransaction implements CatalogTransaction {
       }
 
       checkNamespaceExists(identifier.namespace());
-      // the origin's create, which commits only if asked to: this transaction takes its metadata
-      Entry entry = new Entry(identifier, null, null, delegate.createTransaction());
+      // the origin's create, which commits only if asked to: this transaction takes its metadata.
+      // Where the origin held a table of this name when the transaction read its names or loaded
+      // it (one it dropped or renamed away since), the origin's builder looks it up and refuses
+      // one it still holds; otherwise the origin may stage the create without looking, and a
+      // table another writer created since is found where the commit takes effect
+      boolean held = loadedNames.contains(identifier) || names().tableExists(identifier);
+      Transaction create =
+          held || !(origin instanceof BaseMetastoreCatalog)
+              ? delegate.createTransaction()
+              : ((BaseMetastoreCatalog) origin).createTransactionOfAbsentTable(delegate);
+      Entry entry = new Entry(identifier, null, null, create);
       entries.add(entry);
       byName.put(identifier, entry);
       gone.remove(identifier);

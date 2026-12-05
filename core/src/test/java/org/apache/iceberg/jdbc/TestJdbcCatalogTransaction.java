@@ -78,6 +78,9 @@ public class TestJdbcCatalogTransaction extends CatalogTransactionTests<JdbcCata
   private final AtomicReference<Runnable> beforeEnd = new AtomicReference<>();
   // the next COMMIT of the catalog under test commits, then fails as a lost connection
   private final AtomicBoolean loseCommitAnswer = new AtomicBoolean(false);
+  // the SQL statements the catalog under test prepared, in order
+  private final List<String> statements =
+      java.util.Collections.synchronizedList(Lists.newArrayList());
   private final List<JdbcCatalog> catalogs = Lists.newArrayList();
   private JdbcCatalog catalog;
 
@@ -99,6 +102,15 @@ public class TestJdbcCatalogTransaction extends CatalogTransactionTests<JdbcCata
   @Override
   protected boolean conflictsOnTableVersions() {
     return true;
+  }
+
+  /**
+   * Whether the catalog's transactions read its names as {@link
+   * org.apache.iceberg.catalog.CatalogNames#of} reads any catalog's, a namespace at a time
+   * (TestJdbcCatalogTransactionListedNames), rather than as JdbcCatalog reads its own.
+   */
+  protected boolean listsNames() {
+    return false;
   }
 
   /** The catalog table's schema version: V1, which has views. */
@@ -133,11 +145,18 @@ public class TestJdbcCatalogTransaction extends CatalogTransactionTests<JdbcCata
 
   private JdbcCatalog newCatalog(boolean hooked) {
     Map<String, String> properties = properties();
+    java.util.function.Function<Map<String, String>, JdbcClientPool> pool =
+        hooked ? props -> new HookedClientPool(props.get(CatalogProperties.URI), props) : null;
     JdbcCatalog jdbcCatalog =
-        new JdbcCatalog(
-            null,
-            hooked ? props -> new HookedClientPool(props.get(CatalogProperties.URI), props) : null,
-            true);
+        listsNames()
+            ? new JdbcCatalog(null, pool, true) {
+              @Override
+              public CatalogTransaction createTransaction(
+                  CatalogTransaction.IsolationLevel isolationLevel) {
+                return new org.apache.iceberg.catalog.BaseCatalogTransaction(this, isolationLevel);
+              }
+            }
+            : new JdbcCatalog(null, pool, true);
     jdbcCatalog.setConf(new Configuration());
     jdbcCatalog.initialize("jdbc_txn", properties);
     catalogs.add(jdbcCatalog);
@@ -386,6 +405,224 @@ public class TestJdbcCatalogTransaction extends CatalogTransactionTests<JdbcCata
     assertThat(catalog.tableExists(TABLE_B)).isFalse();
   }
 
+  /**
+   * The statements a transaction that copies a tree of namespaces (each level {@code width}
+   * namespaces in each of the one above, {@code depth} levels), with {@code tablesPerLeaf} tables
+   * and {@code viewsPerLeaf} views in each leaf, issues while it stages, and at its commit.
+   */
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({
+    "1, 1, 1, 0",
+    "1, 1, 10, 0",
+    "2, 4, 5, 0",
+    "2, 4, 5, 3"
+  })
+  public void statementsOfATreeCopy(int width, int depth, int tablesPerLeaf, int viewsPerLeaf) {
+    org.assertj.core.api.Assumptions.assumeThat(viewsPerLeaf == 0 || supportsViews()).isTrue();
+    createTables();
+    Namespace root = Namespace.of("copy");
+    List<Namespace> namespaces = Lists.newArrayList(root);
+    List<Namespace> level = Lists.newArrayList(root);
+    for (int d = 1; d < depth; d += 1) {
+      List<Namespace> next = Lists.newArrayList();
+      for (Namespace parent : level) {
+        for (int w = 0; w < width; w += 1) {
+          String[] levels = java.util.Arrays.copyOf(parent.levels(), parent.length() + 1);
+          levels[parent.length()] = "ns" + w;
+          next.add(Namespace.of(levels));
+        }
+      }
+      namespaces.addAll(next);
+      level = next;
+    }
+
+    CatalogTransaction catalogTx =
+        catalog.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+    Catalog txCatalog = catalogTx.asCatalog();
+    statements.clear();
+    namespaces.forEach(ns -> ((SupportsNamespaces) txCatalog).createNamespace(ns));
+    int tables = 0;
+    int views = 0;
+    for (Namespace leaf : level) {
+      for (int t = 0; t < tablesPerLeaf; t += 1) {
+        txCatalog
+            .buildTable(TableIdentifier.of(leaf, "t" + t), SCHEMA)
+            .withPartitionSpec(SPEC)
+            .create();
+        tables += 1;
+      }
+      for (int v = 0; v < viewsPerLeaf; v += 1) {
+        catalogTx
+            .asViewCatalog()
+            .buildView(TableIdentifier.of(leaf, "v" + v))
+            .withSchema(SCHEMA)
+            .withDefaultNamespace(leaf)
+            .withQuery("spark", "SELECT * FROM t0")
+            .create();
+        views += 1;
+      }
+    }
+
+    List<String> staging = Lists.newArrayList(statements);
+    statements.clear();
+    catalogTx.commitTransaction();
+    List<String> committing = Lists.newArrayList(statements);
+    System.out.printf(
+        "tree-copy namespaces=%d tables=%d views=%d staging=%d commit=%d%n",
+        namespaces.size(), tables, views, staging.size(), committing.size());
+    staging.stream()
+        .collect(Collectors.groupingBy(sql -> sql, java.util.TreeMap::new, Collectors.counting()))
+        .forEach((sql, count) -> System.out.printf("tree-copy   %4d %s%n", count, sql));
+    assertThat(catalog.listTables(level.get(0))).hasSize(tablesPerLeaf);
+    if (listsNames()) {
+      // each namespace's existence, asked once in up to two queries; nothing of a table or view
+      assertThat(staging).hasSizeLessThanOrEqualTo(2 * namespaces.size());
+    } else {
+      // every namespace, in two queries
+      assertThat(staging).hasSize(2);
+    }
+  }
+
+  /**
+   * The statements a transaction that creates {@code tables} tables and {@code views} views in a
+   * namespace that exists issues while it stages.
+   */
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"1, 0", "10, 0", "10, 3"})
+  public void statementsOfCreatesInANamespace(int tables, int views) {
+    org.assertj.core.api.Assumptions.assumeThat(views == 0 || supportsViews()).isTrue();
+    createTables();
+    CatalogTransaction catalogTx =
+        catalog.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+    Catalog txCatalog = catalogTx.asCatalog();
+    statements.clear();
+    for (int t = 0; t < tables; t += 1) {
+      txCatalog
+          .buildTable(TableIdentifier.of(NS, "t" + t), SCHEMA)
+          .withPartitionSpec(SPEC)
+          .create();
+    }
+
+    for (int v = 0; v < views; v += 1) {
+      catalogTx
+          .asViewCatalog()
+          .buildView(TableIdentifier.of(NS, "v" + v))
+          .withSchema(SCHEMA)
+          .withDefaultNamespace(NS)
+          .withQuery("spark", "SELECT * FROM a")
+          .create();
+    }
+
+    List<String> staging = Lists.newArrayList(statements);
+    catalogTx.commitTransaction();
+    System.out.printf("ns-creates tables=%d views=%d staging=%d%n", tables, views, staging.size());
+    staging.stream()
+        .collect(Collectors.groupingBy(sql -> sql, java.util.TreeMap::new, Collectors.counting()))
+        .forEach((sql, count) -> System.out.printf("ns-creates   %4d %s%n", count, sql));
+    assertThat(catalog.listTables(NS)).hasSize(tables + 2);
+    // the namespace's existence and listings, once each, whatever the number of creates
+    assertThat(staging).hasSizeLessThanOrEqualTo(listsNames() ? 5 : 3);
+  }
+
+  /**
+   * A catalog whose table operations another layer wraps (as a benchmark's counting does) stages a
+   * create its transaction found absent without looking the table up, as JdbcCatalog's own
+   * operations do, and the created tables take appends staged through the wrapper.
+   */
+  @Test
+  public void createsThroughWrappedOperationsDoNotLookTheTablesUp() {
+    org.assertj.core.api.Assumptions.assumeThat(listsNames()).isFalse();
+    createTables();
+    JdbcCatalog wrapped =
+        new JdbcCatalog(
+            null, props -> new HookedClientPool(props.get(CatalogProperties.URI), props), true) {
+          @Override
+          protected org.apache.iceberg.TableOperations newTableOps(TableIdentifier identifier) {
+            return new ForwardingOperations(super.newTableOps(identifier));
+          }
+        };
+    wrapped.setConf(new Configuration());
+    wrapped.initialize("jdbc_txn", properties());
+    catalogs.add(wrapped);
+
+    CatalogTransaction catalogTx =
+        wrapped.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+    statements.clear();
+    for (int t = 0; t < 10; t += 1) {
+      catalogTx
+          .asCatalog()
+          .createTable(TableIdentifier.of(NS, "t" + t), SCHEMA, SPEC)
+          .newFastAppend()
+          .appendFile(FILE_C)
+          .commit();
+    }
+
+    // every namespace in two queries, and the namespace's tables and views in one
+    assertThat(statements).hasSize(3);
+    catalogTx.commitTransaction();
+    assertThat(catalog.listTables(NS)).hasSize(12);
+    assertThat(snapshots(TableIdentifier.of(NS, "t9"))).isEqualTo(1);
+  }
+
+  /** Table operations that only forward to others. */
+  private static class ForwardingOperations implements org.apache.iceberg.TableOperations {
+    private final org.apache.iceberg.TableOperations ops;
+
+    ForwardingOperations(org.apache.iceberg.TableOperations ops) {
+      this.ops = ops;
+    }
+
+    @Override
+    public TableMetadata current() {
+      return ops.current();
+    }
+
+    @Override
+    public TableMetadata refresh() {
+      return ops.refresh();
+    }
+
+    @Override
+    public void commit(TableMetadata base, TableMetadata metadata) {
+      ops.commit(base, metadata);
+    }
+
+    @Override
+    public FileIO io() {
+      return ops.io();
+    }
+
+    @Override
+    public org.apache.iceberg.encryption.EncryptionManager encryption() {
+      return ops.encryption();
+    }
+
+    @Override
+    public String metadataFileLocation(String fileName) {
+      return ops.metadataFileLocation(fileName);
+    }
+
+    @Override
+    public org.apache.iceberg.io.LocationProvider locationProvider() {
+      return ops.locationProvider();
+    }
+
+    @Override
+    public org.apache.iceberg.TableOperations temp(TableMetadata uncommittedMetadata) {
+      return ops.temp(uncommittedMetadata);
+    }
+
+    @Override
+    public long newSnapshotId() {
+      return ops.newSnapshotId();
+    }
+
+    @Override
+    public boolean requireStrictCleanup() {
+      return ops.requireStrictCleanup();
+    }
+  }
+
   /** A client pool whose connections run the test's hooks when a database transaction ends. */
   private class HookedClientPool extends JdbcClientPool {
     HookedClientPool(String dbUrl, Map<String, String> properties) {
@@ -400,6 +637,11 @@ public class TestJdbcCatalogTransaction extends CatalogTransactionTests<JdbcCata
               Connection.class.getClassLoader(),
               new Class<?>[] {Connection.class},
               (proxy, method, args) -> {
+                if (method.getName().equals("prepareStatement")
+                    || method.getName().equals("createStatement")) {
+                  statements.add(args != null && args.length > 0 ? String.valueOf(args[0]) : "");
+                }
+
                 boolean commit = args == null && method.getName().equals("commit");
                 if (commit || (args == null && method.getName().equals("rollback"))) {
                   Runnable hook = beforeEnd.getAndSet(null);
