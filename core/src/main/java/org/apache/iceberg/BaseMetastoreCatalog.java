@@ -24,10 +24,13 @@ import java.util.Map;
 import java.util.function.UnaryOperator;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.exceptions.AlreadyExistsException;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
+import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.metrics.MetricsReporter;
 import org.apache.iceberg.relocated.com.google.common.base.MoreObjects;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
@@ -137,6 +140,99 @@ public abstract class BaseMetastoreCatalog implements Catalog, Closeable {
 
   protected abstract String defaultWarehouseLocation(TableIdentifier tableIdentifier);
 
+  /**
+   * Whether a create of a table its caller has found absent stages without looking the table up
+   * again ({@link #createTransactionOfAbsentTable}): true where this catalog's operations on a
+   * table ({@link #newTableOps}) stage a create without having read the table. False by default:
+   * the create looks the table up, as {@link TableBuilder#createTransaction()} does.
+   */
+  protected boolean createsAbsentTablesUnread() {
+    return false;
+  }
+
+  /**
+   * The create transaction of {@code builder}, one of this catalog's table builders, of a table its
+   * caller has found absent in a read of the catalog's names, as a catalog transaction does ({@link
+   * org.apache.iceberg.catalog.BaseCatalogTransaction}), whose commit checks the name again where
+   * it takes effect. Where this catalog allows it ({@link #createsAbsentTablesUnread()}), it does
+   * not look the table up again; otherwise, and for a builder of another kind, it is {@code
+   * builder}'s {@link TableBuilder#createTransaction()}.
+   *
+   * @throws AlreadyExistsException if the table is looked up and exists
+   */
+  public Transaction createTransactionOfAbsentTable(TableBuilder builder) {
+    if (builder instanceof BaseMetastoreCatalogTableBuilder) {
+      return ((BaseMetastoreCatalogTableBuilder) builder).createTransactionOfAbsent();
+    }
+
+    return builder.createTransaction();
+  }
+
+  /**
+   * Operations on a table found absent without reading it: {@code ops}, but that they hold no
+   * version of the table until they read or commit one.
+   */
+  private static final class AbsentTableOperations implements TableOperations {
+    private final TableOperations ops;
+    private boolean read = false;
+
+    private AbsentTableOperations(TableOperations ops) {
+      this.ops = ops;
+    }
+
+    @Override
+    public TableMetadata current() {
+      return read ? ops.current() : null;
+    }
+
+    @Override
+    public TableMetadata refresh() {
+      this.read = true;
+      return ops.refresh();
+    }
+
+    @Override
+    public void commit(TableMetadata base, TableMetadata metadata) {
+      this.read = true;
+      ops.commit(base, metadata);
+    }
+
+    @Override
+    public FileIO io() {
+      return ops.io();
+    }
+
+    @Override
+    public EncryptionManager encryption() {
+      return ops.encryption();
+    }
+
+    @Override
+    public String metadataFileLocation(String fileName) {
+      return ops.metadataFileLocation(fileName);
+    }
+
+    @Override
+    public LocationProvider locationProvider() {
+      return ops.locationProvider();
+    }
+
+    @Override
+    public TableOperations temp(TableMetadata uncommittedMetadata) {
+      return ops.temp(uncommittedMetadata);
+    }
+
+    @Override
+    public long newSnapshotId() {
+      return ops.newSnapshotId();
+    }
+
+    @Override
+    public boolean requireStrictCleanup() {
+      return ops.requireStrictCleanup();
+    }
+  }
+
   protected class BaseMetastoreCatalogTableBuilder implements TableBuilder {
     private final TableIdentifier identifier;
     private final Schema schema;
@@ -214,6 +310,23 @@ public abstract class BaseMetastoreCatalog implements Catalog, Closeable {
         throw new AlreadyExistsException("Table already exists: %s", identifier);
       }
 
+      return createTransaction(ops);
+    }
+
+    /**
+     * As {@link #createTransaction()}, of a table the caller found absent ({@link
+     * BaseMetastoreCatalog#createTransactionOfAbsentTable}): where the catalog allows it, without
+     * looking it up, through operations that hold no version of it until they read or commit one.
+     */
+    private Transaction createTransactionOfAbsent() {
+      if (!createsAbsentTablesUnread()) {
+        return createTransaction();
+      }
+
+      return createTransaction(new AbsentTableOperations(newTableOps(identifier)));
+    }
+
+    private Transaction createTransaction(TableOperations ops) {
       String baseLocation = location != null ? location : defaultWarehouseLocation(identifier);
       tableProperties.putAll(tableOverrideProperties());
       TableMetadata metadata =
