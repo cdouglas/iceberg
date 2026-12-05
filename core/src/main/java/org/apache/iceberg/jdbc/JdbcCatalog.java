@@ -48,6 +48,7 @@ import org.apache.iceberg.Transaction;
 import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.catalog.BaseCatalogTransaction;
 import org.apache.iceberg.catalog.CatalogCommit;
+import org.apache.iceberg.catalog.CatalogNames;
 import org.apache.iceberg.catalog.CatalogTransaction;
 import org.apache.iceberg.catalog.ImmutableCatalogCommit;
 import org.apache.iceberg.catalog.ImmutableTableChange;
@@ -74,6 +75,7 @@ import org.apache.iceberg.relocated.com.google.common.annotations.VisibleForTest
 import org.apache.iceberg.relocated.com.google.common.base.Joiner;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.base.Strings;
+import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
@@ -293,10 +295,159 @@ public class JdbcCatalog extends BaseMetastoreViewCatalog
     }
   }
 
-  /** Creates a catalog transaction of either isolation level ({@link BaseCatalogTransaction}). */
+  /**
+   * Creates a catalog transaction of either isolation level ({@link BaseCatalogTransaction}), whose
+   * name checks read the catalog's names as {@link TransactionNames} reads them.
+   */
   @Override
   public CatalogTransaction createTransaction(CatalogTransaction.IsolationLevel isolationLevel) {
-    return new BaseCatalogTransaction(this, isolationLevel);
+    return new BaseCatalogTransaction(this, isolationLevel, TransactionNames::new);
+  }
+
+  /**
+   * A table a catalog transaction has found absent stages its create without a lookup: the
+   * operations of a table that does not exist hold nothing a create needs, and the transaction's
+   * commit checks the name ({@link JdbcCatalogCommit}).
+   */
+  @Override
+  protected boolean createsAbsentTablesUnread() {
+    return true;
+  }
+
+  /**
+   * The catalog's names for a catalog transaction's checks ({@link CatalogNames}): every namespace
+   * in two queries, of the namespaces the catalog table's rows and the namespace properties' rows
+   * name, the first time the transaction asks about a namespace; and a namespace's tables and views
+   * in one query, the first time it asks about a name there. A namespace exists where a row names
+   * it or a namespace below it, as {@link #namespaceExists} decides. Names are compared exactly: on
+   * a database whose comparisons ignore case (SQLite's {@code LIKE}, which namespaceExists uses for
+   * the namespaces below one; MySQL's default collation), a name that differs from an existing one
+   * only in case passes the transaction's check, and the commit refuses it.
+   */
+  private class TransactionNames implements CatalogNames {
+    private Set<String> namespaces = null;
+    private final Map<Namespace, Set<TableIdentifier>> tables = Maps.newHashMap();
+    private final Map<Namespace, Set<TableIdentifier>> views = Maps.newHashMap();
+
+    /** Every namespace, by its name as a row holds it, and each namespace above one. */
+    private Set<String> namespaces() {
+      if (namespaces == null) {
+        List<String> named = Lists.newArrayList();
+        named.addAll(
+            fetch(
+                row -> row.getString(JdbcUtil.TABLE_NAMESPACE),
+                JdbcUtil.LIST_ALL_NAMESPACES_SQL,
+                catalogName));
+        named.addAll(
+            fetch(
+                row -> row.getString(JdbcUtil.NAMESPACE_NAME),
+                JdbcUtil.LIST_ALL_PROPERTY_NAMESPACES_SQL,
+                catalogName));
+        Set<String> all = Sets.newTreeSet();
+        for (String namespace : named) {
+          for (int dot = namespace.indexOf('.'); dot >= 0; dot = namespace.indexOf('.', dot + 1)) {
+            all.add(namespace.substring(0, dot));
+          }
+
+          all.add(namespace);
+        }
+
+        this.namespaces = all;
+      }
+
+      return namespaces;
+    }
+
+    @Override
+    public boolean namespaceExists(Namespace namespace) {
+      return namespace.isEmpty() || namespaces().contains(JdbcUtil.namespaceToString(namespace));
+    }
+
+    @Override
+    public List<Namespace> listNamespaces(Namespace namespace) {
+      if (!namespaceExists(namespace)) {
+        return ImmutableList.of();
+      }
+
+      List<Namespace> children = Lists.newArrayList();
+      for (String name : namespaces()) {
+        Namespace child = JdbcUtil.stringToNamespace(name);
+        if (child.length() == namespace.length() + 1
+            && Arrays.equals(
+                Arrays.copyOf(child.levels(), namespace.length()), namespace.levels())) {
+          children.add(child);
+        }
+      }
+
+      return children;
+    }
+
+    @Override
+    public List<TableIdentifier> listTables(Namespace namespace) {
+      return ImmutableList.copyOf(tables(namespace));
+    }
+
+    @Override
+    public List<TableIdentifier> listViews(Namespace namespace) {
+      return ImmutableList.copyOf(views(namespace));
+    }
+
+    @Override
+    public boolean tableExists(TableIdentifier identifier) {
+      return tables(identifier.namespace()).contains(identifier);
+    }
+
+    @Override
+    public boolean viewExists(TableIdentifier identifier) {
+      return schemaVersion == JdbcUtil.SchemaVersion.V1
+          && views(identifier.namespace()).contains(identifier);
+    }
+
+    private Set<TableIdentifier> tables(Namespace namespace) {
+      list(namespace);
+      return tables.get(namespace);
+    }
+
+    private Set<TableIdentifier> views(Namespace namespace) {
+      if (schemaVersion != JdbcUtil.SchemaVersion.V1) {
+        throw new UnsupportedOperationException(VIEW_WARNING_LOG_MESSAGE);
+      }
+
+      list(namespace);
+      return views.get(namespace);
+    }
+
+    /** Reads the tables and views in {@code namespace}, in one query, the first time. */
+    private void list(Namespace namespace) {
+      if (tables.containsKey(namespace)) {
+        return;
+      }
+
+      Set<TableIdentifier> namespaceTables = Sets.newLinkedHashSet();
+      Set<TableIdentifier> namespaceViews = Sets.newLinkedHashSet();
+      if (namespaceExists(namespace)) {
+        boolean typed = schemaVersion == JdbcUtil.SchemaVersion.V1;
+        // every row in the namespace, a table's or a view's: the V0 schema has no views
+        List<Map.Entry<String, Boolean>> rows =
+            fetch(
+                row ->
+                    new AbstractMap.SimpleImmutableEntry<>(
+                        row.getString(JdbcUtil.TABLE_NAME),
+                        typed
+                            && JdbcUtil.VIEW_RECORD_TYPE.equals(
+                                row.getString(JdbcUtil.RECORD_TYPE))),
+                JdbcUtil.V0_LIST_TABLE_SQL,
+                catalogName,
+                JdbcUtil.namespaceToString(namespace));
+        for (Map.Entry<String, Boolean> row : rows) {
+          TableIdentifier identifier = TableIdentifier.of(namespace, row.getKey());
+          (row.getValue() ? namespaceViews : namespaceTables).add(identifier);
+        }
+      }
+
+      tables.put(namespace, namespaceTables);
+      views.put(namespace, namespaceViews);
+    }
   }
 
   /**
