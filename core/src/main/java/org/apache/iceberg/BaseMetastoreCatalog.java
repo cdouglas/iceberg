@@ -170,14 +170,26 @@ public abstract class BaseMetastoreCatalog implements Catalog, Closeable {
 
   /**
    * Operations on a table found absent without reading it: {@code ops}, but that they hold no
-   * version of the table until they read or commit one.
+   * version of the table until they read or commit one. Where {@code ops} take manifest list deltas
+   * ({@link ManifestListSink}), so do these ({@link AbsentTableOperationsWithSink}), so that a
+   * transaction's snapshots stage their lists as {@code ops} store them rather than as files.
    */
-  private static final class AbsentTableOperations implements TableOperations {
+  private static class AbsentTableOperations implements TableOperations {
     private final TableOperations ops;
     private boolean read = false;
 
     private AbsentTableOperations(TableOperations ops) {
       this.ops = ops;
+    }
+
+    static AbsentTableOperations of(TableOperations ops) {
+      return ops instanceof ManifestListSink
+          ? new AbsentTableOperationsWithSink(ops)
+          : new AbsentTableOperations(ops);
+    }
+
+    TableOperations wrapped() {
+      return ops;
     }
 
     @Override
@@ -230,6 +242,29 @@ public abstract class BaseMetastoreCatalog implements Catalog, Closeable {
     @Override
     public boolean requireStrictCleanup() {
       return ops.requireStrictCleanup();
+    }
+  }
+
+  /**
+   * {@link AbsentTableOperations} of operations that take manifest list deltas, forwarding them.
+   */
+  private static final class AbsentTableOperationsWithSink extends AbsentTableOperations
+      implements ManifestListSink {
+    private AbsentTableOperationsWithSink(TableOperations ops) {
+      super(ops);
+    }
+
+    @Override
+    public void stageManifestListDelta(
+        long sequenceNumber,
+        long snapshotId,
+        Long parentSnapshotId,
+        Long nextRowId,
+        ManifestListSink.ManifestListDelta delta,
+        Long nextRowIdAfter) {
+      ((ManifestListSink) wrapped())
+          .stageManifestListDelta(
+              sequenceNumber, snapshotId, parentSnapshotId, nextRowId, delta, nextRowIdAfter);
     }
   }
 
@@ -323,7 +358,7 @@ public abstract class BaseMetastoreCatalog implements Catalog, Closeable {
         return createTransaction();
       }
 
-      return createTransaction(new AbsentTableOperations(newTableOps(identifier)));
+      return createTransaction(AbsentTableOperations.of(newTableOps(identifier)));
     }
 
     private Transaction createTransaction(TableOperations ops) {
