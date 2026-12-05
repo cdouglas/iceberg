@@ -50,6 +50,7 @@ import org.apache.iceberg.Transaction;
 import org.apache.iceberg.exceptions.AlreadyExistsException;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.NamespaceNotEmptyException;
+import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expressions;
@@ -2011,5 +2012,316 @@ public abstract class CatalogTransactionTests<
     assertThat(commitCatalogChanges(catalogTx)).isFalse();
     assertThat(((ViewCatalog) catalog()).viewExists(view)).isTrue();
     assertThat(snapshots(A)).isEqualTo(1);
+  }
+
+  /**
+   * Stages {@code stage}, an operation another writer has since made impossible, which a catalog
+   * may refuse as it stages ({@code refused}) or let through, the transaction having checked it
+   * against the catalog's names as it first read them: then the commit refuses it, as a whole.
+   * Returns whether it was staged.
+   */
+  private boolean stagedThenRefused(
+      CatalogTransaction catalogTx, Runnable stage, Class<?>... refused) {
+    try {
+      stage.run();
+    } catch (RuntimeException e) {
+      assertThat(e).isInstanceOfAny(refused);
+      return false;
+    }
+
+    assertThatThrownBy(catalogTx::commitTransaction)
+        .isInstanceOfAny(
+            CommitFailedException.class,
+            AlreadyExistsException.class,
+            NoSuchNamespaceException.class);
+    return true;
+  }
+
+  @ParameterizedTest
+  @EnumSource(CatalogTransaction.IsolationLevel.class)
+  public void aTableCreatedSinceTheTransactionReadItsNamesFailsItsCommit(
+      CatalogTransaction.IsolationLevel isolationLevel) {
+    assumeThat(supportsCatalogChanges()).isTrue();
+    createIdentityTables();
+    TableIdentifier first = TableIdentifier.of("ns", "c");
+    TableIdentifier raced = TableIdentifier.of("ns", "d");
+    CatalogTransaction catalogTx = begin(isolationLevel);
+    Catalog txCatalog = catalogTx.asCatalog();
+    txCatalog.createTable(first, SCHEMA, ID_SPEC);
+    assertThat(txCatalog.listTables(Namespace.of("ns"))).containsExactlyInAnyOrder(A, B, first);
+
+    catalog()
+        .createTable(raced, SCHEMA, ID_SPEC)
+        .newFastAppend()
+        .appendFile(idFile("d", 1))
+        .commit();
+
+    if (stagedThenRefused(
+        catalogTx,
+        () -> txCatalog.createTable(raced, SCHEMA, ID_SPEC),
+        AlreadyExistsException.class)) {
+      assertThat(catalog().tableExists(first)).isFalse();
+    }
+
+    assertThat(snapshots(raced)).isEqualTo(1);
+  }
+
+  @ParameterizedTest
+  @EnumSource(CatalogTransaction.IsolationLevel.class)
+  public void aNamespaceCreatedSinceTheTransactionReadItsNamesFailsItsCommit(
+      CatalogTransaction.IsolationLevel isolationLevel) {
+    assumeThat(supportsCatalogChanges()).isTrue();
+    Namespace first = Namespace.of("first");
+    Namespace raced = Namespace.of("raced");
+    CatalogTransaction catalogTx = begin(isolationLevel);
+    SupportsNamespaces txNamespaces = (SupportsNamespaces) catalogTx.asCatalog();
+    assertThat(txNamespaces.namespaceExists(raced)).isFalse();
+    txNamespaces.createNamespace(first, ImmutableMap.of("owner", "tx"));
+
+    catalog().createNamespace(raced, ImmutableMap.of("owner", "other"));
+
+    if (stagedThenRefused(
+        catalogTx,
+        () -> txNamespaces.createNamespace(raced, ImmutableMap.of("owner", "tx")),
+        AlreadyExistsException.class)) {
+      assertThat(catalog().namespaceExists(first)).isFalse();
+    }
+
+    assertThat(catalog().loadNamespaceMetadata(raced)).containsEntry("owner", "other");
+  }
+
+  @ParameterizedTest
+  @EnumSource(CatalogTransaction.IsolationLevel.class)
+  public void aViewCreatedSinceTheTransactionReadItsNamesFailsItsCommit(
+      CatalogTransaction.IsolationLevel isolationLevel) {
+    assumeThat(supportsViews() && supportsCatalogChanges()).isTrue();
+    createIdentityTables();
+    TableIdentifier first = TableIdentifier.of("ns", "v1");
+    TableIdentifier raced = TableIdentifier.of("ns", "v2");
+    CatalogTransaction catalogTx = begin(isolationLevel);
+    ViewCatalog txViews = catalogTx.asViewCatalog();
+    txViews
+        .buildView(first)
+        .withSchema(SCHEMA)
+        .withDefaultNamespace(first.namespace())
+        .withQuery("spark", "SELECT * FROM a")
+        .create();
+
+    createView(raced, "SELECT * FROM b");
+
+    if (stagedThenRefused(
+        catalogTx,
+        () ->
+            txViews
+                .buildView(raced)
+                .withSchema(SCHEMA)
+                .withDefaultNamespace(raced.namespace())
+                .withQuery("spark", "SELECT * FROM a")
+                .create(),
+        AlreadyExistsException.class)) {
+      assertThat(((ViewCatalog) catalog()).viewExists(first)).isFalse();
+    }
+
+    assertThat(sql(((ViewCatalog) catalog()).loadView(raced))).isEqualTo("SELECT * FROM b");
+  }
+
+  @ParameterizedTest
+  @EnumSource(CatalogTransaction.IsolationLevel.class)
+  public void aNamespaceDroppedSinceTheTransactionReadItsNamesFailsItsCommit(
+      CatalogTransaction.IsolationLevel isolationLevel) {
+    assumeThat(supportsCatalogChanges()).isTrue();
+    createIdentityTables();
+    Namespace dropped = Namespace.of("dropped");
+    catalog().createNamespace(dropped);
+    TableIdentifier first = TableIdentifier.of("ns", "c");
+    CatalogTransaction catalogTx = begin(isolationLevel);
+    Catalog txCatalog = catalogTx.asCatalog();
+    assertThat(((SupportsNamespaces) txCatalog).namespaceExists(dropped)).isTrue();
+    txCatalog.createTable(first, SCHEMA, ID_SPEC);
+
+    catalog().dropNamespace(dropped);
+
+    if (stagedThenRefused(
+        catalogTx,
+        () -> txCatalog.createTable(TableIdentifier.of(dropped, "t"), SCHEMA, ID_SPEC),
+        NoSuchNamespaceException.class)) {
+      assertThat(catalog().tableExists(first)).isFalse();
+    }
+
+    assertThat(catalog().namespaceExists(dropped)).isFalse();
+  }
+
+  /**
+   * A transaction refuses an operation only where the catalog does now: a name its names hold, or a
+   * namespace they lack, is asked of the catalog again first.
+   */
+  @ParameterizedTest
+  @EnumSource(CatalogTransaction.IsolationLevel.class)
+  public void namesChangedSinceTheTransactionReadThemAreCheckedAgainBeforeARefusal(
+      CatalogTransaction.IsolationLevel isolationLevel) {
+    createIdentityTables();
+    Namespace emptied = Namespace.of("emptied");
+    TableIdentifier inEmptied = TableIdentifier.of(emptied, "t");
+    catalog().createNamespace(emptied);
+    catalog().createTable(inEmptied, SCHEMA, ID_SPEC);
+    Namespace late = Namespace.of("late");
+    Namespace freed = Namespace.of("freed");
+    catalog().createNamespace(freed);
+    CatalogTransaction catalogTx = begin(isolationLevel);
+    Catalog txCatalog = catalogTx.asCatalog();
+    SupportsNamespaces txNamespaces = (SupportsNamespaces) txCatalog;
+    assertThat(txCatalog.listTables(Namespace.of("ns"))).containsExactlyInAnyOrder(A, B);
+    assertThat(txCatalog.listTables(emptied)).containsExactly(inEmptied);
+    assertThat(txNamespaces.namespaceExists(late)).isFalse();
+    assertThat(txNamespaces.namespaceExists(freed)).isTrue();
+
+    // another writer frees a name, empties a namespace, drops one and creates another
+    catalog().dropTable(B, false);
+    catalog().dropTable(inEmptied, false);
+    catalog().dropNamespace(freed);
+    catalog().createNamespace(late);
+
+    txCatalog.createTable(B, SCHEMA, ID_SPEC);
+    txCatalog.createTable(TableIdentifier.of(late, "t"), SCHEMA, ID_SPEC);
+    assertThat(txCatalog.listTables(late)).containsExactly(TableIdentifier.of(late, "t"));
+    txNamespaces.createNamespace(freed);
+    assertThat(txNamespaces.dropNamespace(emptied)).isTrue();
+    txCatalog.loadTable(A).newFastAppend().appendFile(idFile("a-2", 2)).commit();
+
+    if (commitCatalogChanges(catalogTx)) {
+      assertThat(snapshots(B)).isZero();
+      assertThat(catalog().tableExists(TableIdentifier.of(late, "t"))).isTrue();
+      assertThat(catalog().namespaceExists(freed)).isTrue();
+      assertThat(catalog().namespaceExists(emptied)).isFalse();
+      assertThat(snapshots(A)).isEqualTo(2);
+    }
+  }
+
+  /**
+   * A transaction's listings are of the catalog's names as it first read them, with its own
+   * changes: they read the same each time.
+   */
+  @Test
+  public void aTransactionsListingsAreOfTheNamesItRead() {
+    createIdentityTables();
+    CatalogTransaction catalogTx = begin(SNAPSHOT);
+    Catalog txCatalog = catalogTx.asCatalog();
+    SupportsNamespaces txNamespaces = (SupportsNamespaces) txCatalog;
+    TableIdentifier created = TableIdentifier.of("ns", "c");
+    assertThat(txCatalog.listTables(Namespace.of("ns"))).containsExactlyInAnyOrder(A, B);
+    assertThat(txNamespaces.namespaceExists(Namespace.of("other"))).isFalse();
+    assertThat(txNamespaces.listNamespaces(Namespace.empty())).containsExactly(Namespace.of("ns"));
+
+    catalog().createTable(TableIdentifier.of("ns", "d"), SCHEMA, ID_SPEC);
+    catalog().createNamespace(Namespace.of("other"));
+    txCatalog.createTable(created, SCHEMA, ID_SPEC);
+
+    assertThat(txCatalog.listTables(Namespace.of("ns"))).containsExactlyInAnyOrder(A, B, created);
+    assertThat(txNamespaces.namespaceExists(Namespace.of("other"))).isFalse();
+    assertThat(txNamespaces.listNamespaces(Namespace.empty())).containsExactly(Namespace.of("ns"));
+  }
+
+  /**
+   * A table the transaction dropped or renamed away keeps its name from a create in the
+   * transaction, as the catalog's table builder still finds it; so does one another writer created
+   * since the transaction read the catalog's names, once the transaction loaded it.
+   */
+  @ParameterizedTest
+  @EnumSource(CatalogTransaction.IsolationLevel.class)
+  public void aTableTheTransactionDroppedOrRenamedAwayKeepsItsNameFromACreate(
+      CatalogTransaction.IsolationLevel isolationLevel) {
+    createIdentityTables();
+    TableIdentifier renamed = TableIdentifier.of("ns", "c");
+    TableIdentifier late = TableIdentifier.of("ns", "late");
+    CatalogTransaction catalogTx = begin(isolationLevel);
+    Catalog txCatalog = catalogTx.asCatalog();
+    assertThat(txCatalog.listTables(Namespace.of("ns"))).containsExactlyInAnyOrder(A, B);
+    catalog().createTable(late, SCHEMA, ID_SPEC);
+
+    assertThat(txCatalog.dropTable(B, false)).isTrue();
+    assertThatThrownBy(() -> txCatalog.createTable(B, SCHEMA, ID_SPEC))
+        .isInstanceOf(AlreadyExistsException.class)
+        .hasMessageContaining("already exists");
+    txCatalog.renameTable(A, renamed);
+    assertThatThrownBy(() -> txCatalog.createTable(A, SCHEMA, ID_SPEC))
+        .isInstanceOf(AlreadyExistsException.class)
+        .hasMessageContaining("already exists");
+    assertThat(txCatalog.loadTable(late)).isNotNull();
+    assertThat(txCatalog.dropTable(late, false)).isTrue();
+    assertThatThrownBy(() -> txCatalog.createTable(late, SCHEMA, ID_SPEC))
+        .isInstanceOf(AlreadyExistsException.class)
+        .hasMessageContaining("already exists");
+
+    if (commitCatalogChanges(catalogTx)) {
+      assertThat(catalog().listTables(Namespace.of("ns"))).containsExactly(renamed);
+    }
+  }
+
+  /** A table or view the transaction created and dropped is neither; its name is free again. */
+  @ParameterizedTest
+  @EnumSource(CatalogTransaction.IsolationLevel.class)
+  public void aNameTheTransactionCreatedAndDroppedIsFreeAgain(
+      CatalogTransaction.IsolationLevel isolationLevel) {
+    createIdentityTables();
+    TableIdentifier created = TableIdentifier.of("ns", "c");
+    CatalogTransaction catalogTx = begin(isolationLevel);
+    Catalog txCatalog = catalogTx.asCatalog();
+    txCatalog.createTable(created, SCHEMA, ID_SPEC);
+    assertThat(txCatalog.dropTable(created, false)).isTrue();
+    assertThatThrownBy(() -> txCatalog.loadTable(created))
+        .isInstanceOf(NoSuchTableException.class)
+        .hasMessageContaining("does not exist");
+    txCatalog
+        .createTable(created, SCHEMA, ID_SPEC)
+        .newFastAppend()
+        .appendFile(idFile("c", 1))
+        .commit();
+    assertThat(txCatalog.listTables(Namespace.of("ns"))).containsExactlyInAnyOrder(A, B, created);
+
+    if (commitCatalogChanges(catalogTx)) {
+      assertThat(snapshots(created)).isEqualTo(1);
+    }
+  }
+
+  /**
+   * A view the transaction created and dropped is neither, and one of the catalog's it dropped
+   * frees its name for a view the transaction creates.
+   */
+  @ParameterizedTest
+  @EnumSource(CatalogTransaction.IsolationLevel.class)
+  public void aViewNameTheTransactionFreedTakesANewView(
+      CatalogTransaction.IsolationLevel isolationLevel) {
+    assumeThat(supportsViews() && supportsCatalogChanges()).isTrue();
+    createIdentityTables();
+    TableIdentifier created = TableIdentifier.of("ns", "created");
+    TableIdentifier replaced = TableIdentifier.of("ns", "replaced");
+    createView(replaced, "SELECT * FROM a");
+    CatalogTransaction catalogTx = begin(isolationLevel);
+    ViewCatalog txViews = catalogTx.asViewCatalog();
+    for (String sql : Arrays.asList("SELECT * FROM a", "SELECT * FROM b")) {
+      txViews
+          .buildView(created)
+          .withSchema(SCHEMA)
+          .withDefaultNamespace(created.namespace())
+          .withQuery("spark", sql)
+          .create();
+      if (sql.endsWith("a")) {
+        assertThat(txViews.dropView(created)).isTrue();
+      }
+    }
+
+    assertThat(txViews.dropView(replaced)).isTrue();
+    txViews
+        .buildView(replaced)
+        .withSchema(SCHEMA)
+        .withDefaultNamespace(replaced.namespace())
+        .withQuery("spark", "SELECT * FROM b")
+        .create();
+
+    catalogTx.commitTransaction();
+    ViewCatalog views = (ViewCatalog) catalog();
+    assertThat(sql(views.loadView(created))).isEqualTo("SELECT * FROM b");
+    assertThat(sql(views.loadView(replaced))).isEqualTo("SELECT * FROM b");
+    assertThat(views.loadView(replaced).versions()).hasSize(1);
   }
 }
