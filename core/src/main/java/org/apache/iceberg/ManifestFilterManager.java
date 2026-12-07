@@ -75,9 +75,15 @@ abstract class ManifestFilterManager<F extends ContentFile<F>> {
   private final Supplier<Map<Integer, PartitionSpec>> specsById;
   private final PartitionSet deleteFilePartitions;
   private final Set<F> deleteFiles = newFileSet();
+  // the files a caller named to delete (delete(F)), which deleteFiles holds with the files each
+  // filtering deleted by a filter or a partition
+  private final Set<F> namedFiles = newFileSet();
   private final Set<String> manifestsWithDeletes = Sets.newHashSet();
   private final PartitionSet dropPartitions;
   private final CharSequenceSet deletePaths = CharSequenceSet.empty();
+  // whether the last filtering deleted every file and path named to delete: one the manifests it
+  // filtered lack, it deleted nothing for
+  private boolean deletedEveryNamedFile = true;
   // count of manifests that were rewritten with different manifest entry status during filtering
   private final AtomicInteger replacedManifestsCount = new AtomicInteger(0);
 
@@ -191,6 +197,7 @@ abstract class ManifestFilterManager<F extends ContentFile<F>> {
     }
 
     deleteFiles.add(file);
+    namedFiles.add(file);
     deleteFilePartitions.add(file.specId(), file.partition());
   }
 
@@ -200,6 +207,15 @@ abstract class ManifestFilterManager<F extends ContentFile<F>> {
     invalidateFilteredCache();
     this.allDeletesReferenceManifests = false;
     deletePaths.add(path);
+  }
+
+  /**
+   * Whether the last {@link #filterManifests} deleted every file and path named to delete (each
+   * {@code delete} of a file or a path): a name its manifests lack it deleted nothing for, where a
+   * filtering of manifests that hold the file would delete it.
+   */
+  boolean deletedEveryNamedFile() {
+    return deletedEveryNamedFile;
   }
 
   boolean containsDeletes() {
@@ -218,6 +234,7 @@ abstract class ManifestFilterManager<F extends ContentFile<F>> {
    */
   List<ManifestFile> filterManifests(Schema tableSchema, List<ManifestFile> manifests) {
     if (manifests == null || manifests.isEmpty()) {
+      this.deletedEveryNamedFile = namedFiles.isEmpty() && deletePaths.isEmpty();
       validateRequiredDeletes();
       return ImmutableList.of();
     }
@@ -236,7 +253,9 @@ abstract class ManifestFilterManager<F extends ContentFile<F>> {
               filtered[index] = manifest;
             });
 
-    deleteFiles.addAll(deletedFiles(filtered));
+    Set<F> deleted = deletedFiles(filtered);
+    this.deletedEveryNamedFile = deletesEveryNamedFile(deleted);
+    deleteFiles.addAll(deleted);
 
     validateRequiredDeletes(filtered);
 
@@ -307,6 +326,24 @@ abstract class ManifestFilterManager<F extends ContentFile<F>> {
           "Missing required files to delete: %s",
           COMMA.join(Iterables.filter(deletePaths, path -> !deletedFilePaths.contains(path))));
     }
+  }
+
+  /** Whether {@code deleted}, the files a filtering deleted, holds every file and path named. */
+  @SuppressWarnings("CollectionUndefinedEquality")
+  private boolean deletesEveryNamedFile(Set<F> deleted) {
+    if (!deleted.containsAll(namedFiles)) {
+      return false;
+    }
+
+    if (deletePaths.isEmpty()) {
+      return true;
+    }
+
+    CharSequenceSet deletedPaths =
+        deleted.stream()
+            .map(ContentFile::location)
+            .collect(Collectors.toCollection(CharSequenceSet::empty));
+    return deletedPaths.containsAll(deletePaths);
   }
 
   private Set<F> deletedFiles(ManifestFile[] manifests) {
