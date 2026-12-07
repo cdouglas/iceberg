@@ -87,7 +87,10 @@ import org.slf4j.LoggerFactory;
  * Keeps common functionality to create a new snapshot.
  *
  * <p>The number of attempted commits is controlled by {@link TableProperties#COMMIT_NUM_RETRIES}
- * and {@link TableProperties#COMMIT_NUM_RETRIES_DEFAULT} properties.
+ * and {@link TableProperties#COMMIT_NUM_RETRIES_DEFAULT} properties. A commit's first attempt
+ * applies its changes to the table as its operations hold it where they allow it ({@link
+ * TableOperations#canStageOnCurrent}), and again on a refresh if that fails; each retry to the
+ * table as a refresh finds it.
  */
 @SuppressWarnings("UnnecessaryAnonymousClass")
 abstract class SnapshotProducer<ThisT> implements SnapshotUpdate<ThisT> {
@@ -123,6 +126,11 @@ abstract class SnapshotProducer<ThisT> implements SnapshotUpdate<ThisT> {
   // Encryption keys required by the manifest list written in the current commit attempt.
   private FileEncryptionKeys manifestListEncryptionKeys;
   private boolean stageOnly = false;
+  // whether the attempt applying now is the first of a commit, which may stage on the table as its
+  // operations hold it (TableOperations#canStageOnCurrent); a retry, or an apply() outside a
+  // commit, refreshes. And whether the attempt applying now staged on it
+  private boolean firstAttempt = false;
+  private boolean stagedOnCurrent = false;
   private Consumer<String> deleteFunc = defaultDelete;
   private SnapshotAncestryValidator snapshotAncestryValidator =
       SnapshotAncestryValidator.NON_VALIDATING;
@@ -536,7 +544,8 @@ abstract class SnapshotProducer<ThisT> implements SnapshotUpdate<ThisT> {
   }
 
   protected TableMetadata refresh() {
-    this.base = ops.refresh();
+    this.stagedOnCurrent = firstAttempt && ops.canStageOnCurrent();
+    this.base = stagedOnCurrent ? ops.current() : ops.refresh();
     return base;
   }
 
@@ -565,6 +574,7 @@ abstract class SnapshotProducer<ThisT> implements SnapshotUpdate<ThisT> {
   public void commit() {
     // this is always set to the latest commit attempt's snapshot id.
     AtomicLong newSnapshotId = new AtomicLong(-1L);
+    AtomicInteger attempts = new AtomicInteger(0);
     try (Timed ignore = commitMetrics().totalDuration().start()) {
       try {
         Tasks.foreach(ops)
@@ -578,7 +588,25 @@ abstract class SnapshotProducer<ThisT> implements SnapshotUpdate<ThisT> {
             .countAttempts(commitMetrics().attempts())
             .run(
                 taskOps -> {
-                  Snapshot newSnapshot = apply();
+                  Snapshot newSnapshot;
+                  this.firstAttempt = attempts.getAndIncrement() == 0;
+                  try {
+                    newSnapshot = apply();
+                  } catch (RuntimeException e) {
+                    if (!stagedOnCurrent) {
+                      throw e;
+                    }
+
+                    // staged on the table as its operations held it, which another writer may have
+                    // changed since (a file it reads removed, a snapshot its checks need added):
+                    // applied again on a refresh, as without staging on it
+                    LOG.debug("Applying again on a refreshed table", e);
+                    this.firstAttempt = false;
+                    newSnapshot = apply();
+                  } finally {
+                    this.firstAttempt = false;
+                    this.stagedOnCurrent = false;
+                  }
                   newSnapshotId.set(newSnapshot.snapshotId());
                   TableMetadata.Builder update = TableMetadata.buildFrom(base);
                   // a snapshot with the id this producer generated is new unless this producer
