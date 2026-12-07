@@ -124,7 +124,9 @@ import org.apache.iceberg.view.ViewUtil;
  * what the origin would now; an operation they let through that another writer has since made
  * impossible (a name taken since, a namespace dropped or filled since) fails at the commit, which
  * checks every name where it takes effect. Loads ({@code loadTable}, {@code tableExists}, {@code
- * loadView}, {@code viewExists}, {@code loadNamespaceMetadata}) read the origin as it is now.
+ * loadView}, {@code viewExists}, {@code loadNamespaceMetadata}) read the origin as it is now; a
+ * catalog that reads its tables more cheaply from one read of it may load them from there ({@link
+ * #loadFromOrigin}), and commit on that read ({@link #commitToOrigin}).
  */
 public class BaseCatalogTransaction implements CatalogTransaction {
   private final Catalog origin;
@@ -245,7 +247,7 @@ public class BaseCatalogTransaction implements CatalogTransaction {
     try {
       CatalogCommit commit = toCommit();
       if (commit.hasChanges() || !commit.reads().isEmpty()) {
-        ((SupportsCatalogTransactions) origin).commitTransaction(commit);
+        commitToOrigin(commit);
       }
 
       hasCommitted = true;
@@ -259,6 +261,31 @@ public class BaseCatalogTransaction implements CatalogTransaction {
     }
 
     cleanUpExpiredSnapshots();
+  }
+
+  /**
+   * Commits {@code commit}, the transaction's net effect, to the origin: by default its {@link
+   * SupportsCatalogTransactions#commitTransaction}. A catalog whose transaction loads its tables
+   * from one read of it ({@link #loadFromOrigin}) may stage the commit on that read, or on any
+   * later one, rather than read itself again: the commit is judged where it takes effect either
+   * way.
+   */
+  protected void commitToOrigin(CatalogCommit commit) {
+    ((SupportsCatalogTransactions) origin).commitTransaction(commit);
+  }
+
+  /**
+   * Loads {@code identifier} from the origin for the transaction to hold: a table, or a metadata
+   * table of one the transaction holds. By default the origin's {@link Catalog#loadTable}, as the
+   * origin is now. A catalog that reads its tables more cheaply from one read of it may load them
+   * from the read its transaction took, taking a table at the version that read has; but a table
+   * that read lacks must be loaded from the origin as it is now, or found absent there, since the
+   * transaction reports a table absent only where the origin has none now, as it refuses nothing
+   * the origin would allow now. A table whose name the transaction checks before a refusal (a
+   * create's, a rename's target) is loaded from the origin as it is now whatever this does.
+   */
+  protected Table loadFromOrigin(TableIdentifier identifier) {
+    return origin.loadTable(identifier);
   }
 
   /**
@@ -430,10 +457,18 @@ public class BaseCatalogTransaction implements CatalogTransaction {
   }
 
   /**
-   * The table {@code name} names in this transaction, loaded from the origin the first time; null
-   * if there is none.
+   * The table {@code name} names in this transaction, loaded from the origin the first time ({@link
+   * #loadFromOrigin}); null if there is none.
    */
   private Entry entry(TableIdentifier name) {
+    return entry(name, false);
+  }
+
+  /**
+   * As {@link #entry(TableIdentifier)}; with {@code now}, a table not loaded yet is loaded from the
+   * origin as it is now, as before a refusal.
+   */
+  private Entry entry(TableIdentifier name, boolean now) {
     Entry entry = byName.get(name);
     if (entry != null || gone.contains(name)) {
       return entry;
@@ -441,7 +476,7 @@ public class BaseCatalogTransaction implements CatalogTransaction {
 
     Table table;
     try {
-      table = origin.loadTable(name);
+      table = now ? origin.loadTable(name) : loadFromOrigin(name);
     } catch (NoSuchTableException e) {
       return null;
     }
@@ -470,16 +505,16 @@ public class BaseCatalogTransaction implements CatalogTransaction {
   /**
    * Whether a table has {@code name} in this transaction: one it staged or loaded under the name,
    * or one of the origin's it has not dropped or renamed away. The origin's is looked for in the
-   * transaction's names, and only if they have it loaded, which confirms it: a table another writer
-   * created since they were read is found where the commit takes effect, and one dropped since is
-   * not taken for one.
+   * transaction's names, and only if they have it loaded from the origin as it is now, which
+   * confirms it: a table another writer created since they were read is found where the commit
+   * takes effect, and one dropped since is not taken for one.
    */
   private boolean tableHas(TableIdentifier name) {
     if (byName.containsKey(name)) {
       return true;
     }
 
-    return !gone.contains(name) && names().tableExists(name) && entry(name) != null;
+    return !gone.contains(name) && names().tableExists(name) && entry(name, true) != null;
   }
 
   /** As {@link #tableHas}, of a view. */
@@ -878,7 +913,7 @@ public class BaseCatalogTransaction implements CatalogTransaction {
         throw new NoSuchTableException("Table does not exist: %s", identifier);
       }
 
-      Table metadataTable = origin.loadTable(identifier);
+      Table metadataTable = loadFromOrigin(identifier);
       if (table != null) {
         recordWholeRead(table);
       }
