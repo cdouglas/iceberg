@@ -33,6 +33,9 @@ import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
 import javax.annotation.Nonnull;
 import org.apache.iceberg.exceptions.ValidationException;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.LocationProvider;
+import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Streams;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestTemplate;
@@ -90,6 +93,116 @@ public class TestSnapshotProducer extends TestBase {
       int workerPoolSize, int fileCount, int expectedManifestWriterCount, String errMsg) {
     int writerCount = SnapshotProducer.manifestWriterCount(workerPoolSize, fileCount);
     assertThat(writerCount).as(errMsg).isEqualTo(expectedManifestWriterCount);
+  }
+
+  /**
+   * Table operations over {@code ops} that let a commit's first attempt stage on {@link
+   * TableOperations#current()}, which is {@code held} until a refresh, and record each {@code
+   * refresh} and {@code canStageOnCurrent} in {@code calls}.
+   */
+  private static TableOperations staging(
+      TestTables.TestTableOperations ops, TableMetadata held, List<String> calls) {
+    return new TableOperations() {
+      private TableMetadata current = held;
+
+      @Override
+      public TableMetadata current() {
+        return current;
+      }
+
+      @Override
+      public TableMetadata refresh() {
+        calls.add("refresh");
+        this.current = ops.refresh();
+        return current;
+      }
+
+      @Override
+      public boolean canStageOnCurrent() {
+        calls.add("canStageOnCurrent");
+        return true;
+      }
+
+      @Override
+      public void commit(TableMetadata base, TableMetadata metadata) {
+        ops.commit(base, metadata);
+        this.current = ops.current();
+      }
+
+      @Override
+      public FileIO io() {
+        return ops.io();
+      }
+
+      @Override
+      public String metadataFileLocation(String fileName) {
+        return ops.metadataFileLocation(fileName);
+      }
+
+      @Override
+      public LocationProvider locationProvider() {
+        return ops.locationProvider();
+      }
+
+      @Override
+      public long newSnapshotId() {
+        return ops.newSnapshotId();
+      }
+    };
+  }
+
+  /**
+   * A commit's first attempt stages on the table as its operations hold it where they allow it
+   * ({@link TableOperations#canStageOnCurrent}); each retry refreshes, as an apply() outside a
+   * commit does.
+   */
+  @TestTemplate
+  public void testFirstAttemptStagesOnCurrentWhereItsOperationsAllowIt() {
+    table.newFastAppend().appendFile(FILE_A).commit();
+    TestTables.TestTableOperations ops = table.ops();
+    List<String> calls = Lists.newArrayList();
+
+    new FastAppend(table.name(), staging(ops, ops.current(), calls)).appendFile(FILE_B).commit();
+    assertThat(calls).containsExactly("canStageOnCurrent");
+
+    calls.clear();
+    ops.failCommits(1);
+    new FastAppend(table.name(), staging(ops, ops.current(), calls)).appendFile(FILE_C).commit();
+    assertThat(calls).containsExactly("canStageOnCurrent", "refresh");
+
+    calls.clear();
+    new FastAppend(table.name(), staging(ops, ops.current(), calls)).appendFile(FILE_D).apply();
+    assertThat(calls).containsExactly("refresh");
+
+    table.refresh();
+    assertThat(table.snapshots()).hasSize(3);
+  }
+
+  /**
+   * A first attempt staged on the table as its operations hold it, which fails as it applies its
+   * changes there (here a delete, which must find its file, of a file the held version does not
+   * have yet), is applied again on a refresh, as a first attempt that refreshed would have been.
+   */
+  @TestTemplate
+  public void testFirstAttemptThatFailsOnCurrentIsAppliedAgainOnARefresh() {
+    table.newFastAppend().appendFile(FILE_A).commit();
+    TestTables.TestTableOperations ops = table.ops();
+    TableMetadata held = ops.current();
+    table.newFastAppend().appendFile(FILE_B).commit();
+    List<String> calls = Lists.newArrayList();
+
+    new StreamingDelete(table.name(), staging(ops, held, calls))
+        .deleteFile(FILE_B)
+        .validateFilesExist()
+        .commit();
+    assertThat(calls).containsExactly("canStageOnCurrent", "refresh");
+
+    table.refresh();
+    assertThat(table.snapshots()).hasSize(3);
+    assertThat(table.currentSnapshot().operation()).isEqualTo(DataOperations.DELETE);
+    assertThat(table.currentSnapshot().summary())
+        .containsEntry(SnapshotSummary.DELETED_FILES_PROP, "1")
+        .containsEntry(SnapshotSummary.TOTAL_DATA_FILES_PROP, "1");
   }
 
   @TestTemplate
