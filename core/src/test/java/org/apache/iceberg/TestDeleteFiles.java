@@ -140,6 +140,44 @@ public class TestDeleteFiles extends TestBase {
   }
 
   @TestTemplate
+  public void testDeleteAppliedAgainCountsTheManifestsItsListReplaced() {
+    commit(
+        table,
+        table.newFastAppend().appendFile(FILE_A).appendFile(FILE_B).appendFile(FILE_C),
+        branch);
+
+    DeleteFiles delete = table.newDelete().deleteFile(FILE_A);
+    // rewrites the table's manifest without FILE_A
+    assertThat(apply(delete, branch).allManifests(table.io())).hasSize(1);
+
+    // another writer rewrites that manifest without FILE_C, so the commit rewrites the other's
+    commit(table, table.newDelete().deleteFile(FILE_C), branch);
+
+    Snapshot snap = commit(table, delete, branch);
+    assertThat(snap.allManifests(table.io())).hasSize(1);
+    assertThat(snap.summary())
+        .containsEntry(SnapshotSummary.DELETED_FILES_PROP, "1")
+        .containsEntry(SnapshotSummary.CREATED_MANIFESTS_COUNT, "1")
+        .containsEntry(SnapshotSummary.KEPT_MANIFESTS_COUNT, "0")
+        .containsEntry(SnapshotSummary.REPLACED_MANIFESTS_COUNT, "1");
+  }
+
+  @TestTemplate
+  public void testDeleteRetriedOnTheSameTableCountsTheManifestItReuses() {
+    commit(table, table.newFastAppend().appendFile(FILE_A).appendFile(FILE_B), branch);
+
+    // the retry reuses the manifest its first attempt rewrote
+    table.ops().failCommits(1);
+    Snapshot snap = commit(table, table.newDelete().deleteFile(FILE_A), branch);
+    assertThat(snap.allManifests(table.io())).hasSize(1);
+    assertThat(snap.summary())
+        .containsEntry(SnapshotSummary.DELETED_FILES_PROP, "1")
+        .containsEntry(SnapshotSummary.CREATED_MANIFESTS_COUNT, "1")
+        .containsEntry(SnapshotSummary.KEPT_MANIFESTS_COUNT, "0")
+        .containsEntry(SnapshotSummary.REPLACED_MANIFESTS_COUNT, "1");
+  }
+
+  @TestTemplate
   public void testAlreadyDeletedFilesAreIgnoredDuringDeletesByRowFilter() {
     PartitionSpec spec = table.spec();
 

@@ -78,8 +78,8 @@ abstract class ManifestFilterManager<F extends ContentFile<F>> {
   private final Set<String> manifestsWithDeletes = Sets.newHashSet();
   private final PartitionSet dropPartitions;
   private final CharSequenceSet deletePaths = CharSequenceSet.empty();
-  // count of manifests that were rewritten with different manifest entry status during filtering
-  private final AtomicInteger replacedManifestsCount = new AtomicInteger(0);
+  // count of manifests that the last filtering rewrote with different manifest entry status
+  private int replacedManifestsCount = 0;
 
   private Expression deleteExpression = Expressions.alwaysFalse();
   private long minSequenceNumber = 0;
@@ -218,6 +218,7 @@ abstract class ManifestFilterManager<F extends ContentFile<F>> {
    */
   List<ManifestFile> filterManifests(Schema tableSchema, List<ManifestFile> manifests) {
     if (manifests == null || manifests.isEmpty()) {
+      this.replacedManifestsCount = 0;
       validateRequiredDeletes();
       return ImmutableList.of();
     }
@@ -235,6 +236,15 @@ abstract class ManifestFilterManager<F extends ContentFile<F>> {
                   filterManifest(tableSchema, manifests.get(index), trustManifestReferences);
               filtered[index] = manifest;
             });
+
+    // count the manifests replaced in this list, whether filtered now or by an earlier attempt
+    int replaced = 0;
+    for (int index = 0; index < filtered.length; index += 1) {
+      if (!filtered[index].path().equals(manifests.get(index).path())) {
+        replaced += 1;
+      }
+    }
+    this.replacedManifestsCount = replaced;
 
     deleteFiles.addAll(deletedFiles(filtered));
 
@@ -325,15 +335,17 @@ abstract class ManifestFilterManager<F extends ContentFile<F>> {
   }
 
   /**
-   * Returns the count of manifests that were replaced (rewritten) during filtering.
+   * Returns the count of manifests that were replaced (rewritten) by the last call to {@link
+   * #filterManifests(Schema, List)}.
    *
    * <p>A manifest is considered replaced when a new manifest was created to replace the original
-   * one (i.e., the original manifest != filtered manifest).
+   * one (i.e., the original manifest != filtered manifest). A retried commit counts only the
+   * manifests of the list it filters, not those an earlier attempt filtered that are gone since.
    *
    * @return the count of replaced manifests
    */
   int replacedManifestsCount() {
-    return replacedManifestsCount.get();
+    return replacedManifestsCount;
   }
 
   /**
@@ -360,7 +372,6 @@ abstract class ManifestFilterManager<F extends ContentFile<F>> {
     // only delete if the filtered copy was created (manifest was replaced)
     if (!manifest.equals(filtered)) {
       deleteFile(filtered.path());
-      replacedManifestsCount.decrementAndGet();
     }
 
     // remove the entry from the cache
@@ -376,7 +387,6 @@ abstract class ManifestFilterManager<F extends ContentFile<F>> {
 
   private void invalidateFilteredCache() {
     cleanUncommitted(SnapshotProducer.EMPTY_SET);
-    replacedManifestsCount.set(0);
   }
 
   /**
@@ -407,9 +417,7 @@ abstract class ManifestFilterManager<F extends ContentFile<F>> {
       // manifest without copying data. if a manifest does have a file to remove, this will break
       // out of the loop and move on to filtering the manifest.
       if (manifestHasDeletedFiles(evaluator, manifest, reader)) {
-        ManifestFile filtered = filterManifestWithDeletedFiles(evaluator, manifest, reader);
-        replacedManifestsCount.incrementAndGet();
-        return filtered;
+        return filterManifestWithDeletedFiles(evaluator, manifest, reader);
       } else {
         filteredManifests.put(manifest, Pair.of(assigned(manifest), manifest));
         return manifest;

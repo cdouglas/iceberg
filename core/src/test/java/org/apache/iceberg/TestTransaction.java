@@ -506,6 +506,29 @@ public class TestTransaction extends TestBase {
   }
 
   @TestTemplate
+  public void testTransactionRetryCountsTheManifestsItsMergeReplaced() {
+    table.updateProperties().set(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2").commit();
+    table.newFastAppend().appendFile(FILE_A).commit();
+    table.newFastAppend().appendFile(FILE_B).commit();
+
+    Transaction txn = table.newTransaction();
+    // merges the new manifest and the table's two
+    txn.newAppend().appendFile(FILE_C).commit();
+
+    // cause the transaction commit to retry, on a third manifest that the retry merges too
+    table.newFastAppend().appendFile(FILE_D).commit();
+
+    txn.commitTransaction();
+
+    Snapshot snap = table.currentSnapshot();
+    assertThat(snap.allManifests(table.io())).hasSize(1);
+    assertThat(snap.summary())
+        .containsEntry(SnapshotSummary.CREATED_MANIFESTS_COUNT, "1")
+        .containsEntry(SnapshotSummary.KEPT_MANIFESTS_COUNT, "0")
+        .containsEntry(SnapshotSummary.REPLACED_MANIFESTS_COUNT, "3");
+  }
+
+  @TestTemplate
   public void testMultipleUpdateTransactionRetryMergeCleanup() {
     // use only one retry and aggressively merge manifests
     table

@@ -1230,6 +1230,43 @@ public class TestMergeAppend extends TestBase {
   }
 
   @TestTemplate
+  public void testMergeAppliedAgainCountsTheManifestsItsListReplaced() {
+    table.updateProperties().set(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2").commit();
+    commit(table, table.newFastAppend().appendFile(FILE_A), branch);
+    commit(table, table.newFastAppend().appendFile(FILE_B), branch);
+
+    AppendFiles append = table.newAppend().appendFile(FILE_C);
+    // merges the new manifest and the table's two
+    assertThat(apply(append, branch).allManifests(table.io())).hasSize(1);
+
+    // another writer's manifest changes the bin, so the commit merges again: the table's three
+    commit(table, table.newFastAppend().appendFile(FILE_D), branch);
+
+    Snapshot snap = commit(table, append, branch);
+    assertThat(snap.allManifests(table.io())).hasSize(1);
+    assertThat(snap.summary())
+        .containsEntry(SnapshotSummary.CREATED_MANIFESTS_COUNT, "1")
+        .containsEntry(SnapshotSummary.KEPT_MANIFESTS_COUNT, "0")
+        .containsEntry(SnapshotSummary.REPLACED_MANIFESTS_COUNT, "3");
+  }
+
+  @TestTemplate
+  public void testMergeRetriedOnTheSameTableCountsTheMergeItReuses() {
+    table.updateProperties().set(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2").commit();
+    commit(table, table.newFastAppend().appendFile(FILE_A), branch);
+    commit(table, table.newFastAppend().appendFile(FILE_B), branch);
+
+    // the retry reuses the manifest its first attempt merged
+    table.ops().failCommits(1);
+    Snapshot snap = commit(table, table.newAppend().appendFile(FILE_C), branch);
+    assertThat(snap.allManifests(table.io())).hasSize(1);
+    assertThat(snap.summary())
+        .containsEntry(SnapshotSummary.CREATED_MANIFESTS_COUNT, "1")
+        .containsEntry(SnapshotSummary.KEPT_MANIFESTS_COUNT, "0")
+        .containsEntry(SnapshotSummary.REPLACED_MANIFESTS_COUNT, "2");
+  }
+
+  @TestTemplate
   public void testRecovery() {
     // merge all manifests for this test
     table.updateProperties().set("commit.manifest.min-count-to-merge", "1").commit();

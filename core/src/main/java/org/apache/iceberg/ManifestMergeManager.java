@@ -46,7 +46,8 @@ abstract class ManifestMergeManager<F extends ContentFile<F>> {
   private final int minCountToMerge;
   private final boolean mergeEnabled;
 
-  // track manifests replaced during bin-packing
+  // manifests the last merge replaced: those of earlier snapshots in the bins it merged, whether it
+  // wrote the merged manifest or reused one an earlier attempt wrote
   private final AtomicInteger replacedManifestsCount = new AtomicInteger(0);
   // cache merge results to reuse when retrying, with the first row ids of the merged manifests: a
   // commit to a v3 table may assign one to a manifest that an earlier attempt merged without one
@@ -81,6 +82,7 @@ abstract class ManifestMergeManager<F extends ContentFile<F>> {
   }
 
   Iterable<ManifestFile> mergeManifests(Iterable<ManifestFile> manifests) {
+    replacedManifestsCount.set(0);
     Iterator<ManifestFile> manifestIter = manifests.iterator();
     if (!mergeEnabled || !manifestIter.hasNext()) {
       return manifests;
@@ -98,10 +100,12 @@ abstract class ManifestMergeManager<F extends ContentFile<F>> {
   }
 
   /**
-   * Returns the count of manifests that were replaced (merged) during bin-packing.
+   * Returns the count of manifests that were replaced (merged) during bin-packing by the last call
+   * to {@link #mergeManifests(Iterable)}.
    *
    * <p>When multiple manifests are merged into a single manifest, each of the original manifests is
-   * considered replaced.
+   * considered replaced. A retried commit counts only the bins it merges, not those an earlier
+   * attempt merged.
    *
    * @return the count of replaced manifests
    */
@@ -126,11 +130,6 @@ abstract class ManifestMergeManager<F extends ContentFile<F>> {
   private void uncache(List<ManifestFile> bin, ManifestFile merged) {
     deleteFile(merged.path());
     mergedManifests.remove(bin);
-    for (ManifestFile m : bin) {
-      if (snapshotId() != m.snapshotId()) {
-        replacedManifestsCount.decrementAndGet();
-      }
-    }
   }
 
   private ManifestFile cachedMerge(List<ManifestFile> bin) {
@@ -202,6 +201,7 @@ abstract class ManifestMergeManager<F extends ContentFile<F>> {
               } else {
                 // merge the bin into a single manifest
                 outputManifests.add(createManifest(specId, bin));
+                countReplaced(bin);
               }
             });
 
@@ -251,15 +251,18 @@ abstract class ManifestMergeManager<F extends ContentFile<F>> {
 
     ManifestFile manifest = writer.toManifestFile();
 
-    // cache the merged manifest to reuse when retrying and track replaced manifests
+    // cache the merged manifest to reuse when retrying
     mergedManifests.put(bin, Pair.of(firstRowIds(bin), manifest));
+
+    return manifest;
+  }
+
+  private void countReplaced(List<ManifestFile> bin) {
     for (ManifestFile m : bin) {
       // only count manifests from previous snapshots; in-memory manifests are not replaced
       if (snapshotId() != m.snapshotId()) {
         replacedManifestsCount.incrementAndGet();
       }
     }
-
-    return manifest;
   }
 }
