@@ -45,7 +45,9 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.catalog.BaseCatalogTransaction;
 import org.apache.iceberg.catalog.Catalog;
+import org.apache.iceberg.catalog.CatalogCommit;
 import org.apache.iceberg.catalog.CatalogTransaction;
 import org.apache.iceberg.catalog.CatalogTransactionTests;
 import org.apache.iceberg.catalog.Namespace;
@@ -201,6 +203,54 @@ public class TestJdbcCatalogTransaction extends CatalogTransactionTests<JdbcCata
 
     catalogTx.commitTransaction();
     assertThat(snapshots(TABLE_A)).isEqualTo(1);
+  }
+
+  /**
+   * A catalog may serve its transactions' loads from one read of it and commit on that read
+   * (BaseCatalogTransaction#loadFromOrigin, #commitToOrigin): a transaction's loads go through the
+   * first, its commit through the second; and a name it checks before a refusal is asked of the
+   * origin now, not of the read, which may still hold a table another writer dropped since.
+   */
+  @Test
+  public void aTransactionLoadsAndCommitsThroughItsCatalogsHooks() {
+    createTables();
+    // the tables as one read of the catalog has them
+    Map<TableIdentifier, Table> read =
+        ImmutableMap.of(TABLE_A, catalog.loadTable(TABLE_A), TABLE_B, catalog.loadTable(TABLE_B));
+    List<TableIdentifier> loads = Lists.newArrayList();
+    List<CatalogCommit> commits = Lists.newArrayList();
+    CatalogTransaction catalogTx =
+        new BaseCatalogTransaction(catalog, CatalogTransaction.IsolationLevel.SNAPSHOT) {
+          @Override
+          protected Table loadFromOrigin(TableIdentifier identifier) {
+            loads.add(identifier);
+            Table table = read.get(identifier);
+            return table != null ? table : super.loadFromOrigin(identifier);
+          }
+
+          @Override
+          protected void commitToOrigin(CatalogCommit commit) {
+            commits.add(commit);
+            super.commitToOrigin(commit);
+          }
+        };
+    Catalog txCatalog = catalogTx.asCatalog();
+    assertThat(txCatalog.listTables(NS)).containsExactlyInAnyOrder(TABLE_A, TABLE_B);
+    newCatalog(false).dropTable(TABLE_B, false);
+
+    txCatalog.loadTable(TABLE_A).newFastAppend().appendFile(FILE_C).commit();
+    // the read still holds b: the create is asked of the catalog, which no longer does
+    txCatalog.createTable(TABLE_B, SCHEMA, SPEC).newFastAppend().appendFile(FILE_D).commit();
+    catalogTx.commitTransaction();
+
+    assertThat(loads).containsExactly(TABLE_A);
+    assertThat(commits).hasSize(1);
+    assertThat(commits.get(0).tableChanges())
+        .extracting(change -> change.identifier())
+        .containsExactly(TABLE_A);
+    assertThat(commits.get(0).createdTables()).containsOnlyKeys(TABLE_B);
+    assertThat(snapshots(TABLE_A)).isEqualTo(2);
+    assertThat(snapshots(TABLE_B)).isEqualTo(1);
   }
 
   /** Tables ns.a and ns.b, each with one file. */
