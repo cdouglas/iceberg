@@ -381,11 +381,19 @@ abstract class MergingSnapshotProducer<ThisT> extends SnapshotProducer<ThisT> {
    * first made (an overwrite that validates by the filter it deletes by would list the delete's two
    * checks twice). Opaque if it validates its ancestry, appends a manifest that keeps its path, or
    * had no parent: a validation may skip a table with no history, which its retry, on one that has
-   * some, would run.
+   * some, would run. Opaque too if it names a file to delete, by its path or as a data or delete
+   * file, that its parent lacks: it deletes nothing for that name, where its retry, on a table that
+   * has the file, deletes it, and no check of the commits since says whether one added it. A file
+   * it named and deleted needs no check: a commit since that removed it rewrote the manifest this
+   * one removes.
    */
   @Override
   protected CommitFootprint footprint(TableMetadata base, Snapshot parent) {
-    if (validatesAncestry() || appendsManifests() || parent == null) {
+    if (validatesAncestry()
+        || appendsManifests()
+        || parent == null
+        || !filterManager.deletedEveryNamedFile()
+        || !deleteFilterManager.deletedEveryNamedFile()) {
       return CommitFootprint.OPAQUE;
     }
     Set<CommitFootprint.Check> all = Sets.newLinkedHashSet(checks);
