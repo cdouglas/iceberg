@@ -42,6 +42,22 @@ public interface TableOperations {
   TableMetadata refresh();
 
   /**
+   * Whether a commit's first attempt may stage its changes on {@link #current()}, the table as
+   * these operations hold it, rather than on a {@link #refresh()}: false by default, since a
+   * catalog that commits only on the base the changes were staged on needs the newest. A catalog
+   * that judges a commit where it takes effect, rather than by its base, may answer true while it
+   * holds a version it read recently enough, saving a read: the commit stands or fails as it would
+   * on a refreshed base, only its chance of a conflict differs. A first attempt staged on {@link
+   * #current()} that fails as it applies its changes (a file of that version gone, a check it fails
+   * there) is applied again on a refresh; a commit's retries refresh, as does an explicit refresh.
+   *
+   * @return whether a commit's first attempt may stage on {@link #current()}
+   */
+  default boolean canStageOnCurrent() {
+    return false;
+  }
+
+  /**
    * Replace the base table metadata with a new version.
    *
    * <p>This method should implement and document atomicity guarantees.
