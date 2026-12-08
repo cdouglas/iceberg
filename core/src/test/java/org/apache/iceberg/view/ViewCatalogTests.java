@@ -22,6 +22,7 @@ import static org.apache.iceberg.TableProperties.GC_ENABLED;
 import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.assertj.core.api.Assumptions.assumeThat;
 
 import java.nio.file.Path;
@@ -2138,5 +2139,98 @@ public abstract class ViewCatalogTests<C extends ViewCatalog & SupportsNamespace
         .hasMessageStartingWith("Table with same name already exists: ns.view");
 
     assertThat(tableCatalog().dropTable(identifier)).isTrue();
+  }
+
+  @Test
+  public void replacingAViewNeverReusesAVersionId() {
+    TableIdentifier identifier = TableIdentifier.of("ns", "view");
+
+    if (requiresNamespaceCreate()) {
+      catalog().createNamespace(identifier.namespace());
+    }
+
+    View view =
+        catalog()
+            .buildView(identifier)
+            .withSchema(SCHEMA)
+            .withDefaultNamespace(identifier.namespace())
+            .withQuery("spark", "select 'a'")
+            .create();
+    replaceQuery(view, "select 'b'");
+
+    // the first definition again: the replace makes its version current, keeping its id
+    replaceQuery(view, "select 'a'");
+    assertThat(view.currentVersion().versionId()).isEqualTo(1);
+
+    // keep one version
+    view.updateProperties().set(ViewProperties.VERSION_HISTORY_SIZE, "1").commit();
+    replaceQuery(view, "select 'c'");
+
+    View loaded = catalog().loadView(identifier);
+    assertThat(loaded.sqlFor("spark").sql()).isEqualTo("select 'c'");
+    assertThat(loaded.currentVersion().versionId())
+        .as("A new definition must take an id the view never had (2 was select 'b')")
+        .isEqualTo(3);
+  }
+
+  @Test
+  public void aStaleRevertNeverMakesAnotherDefinitionCurrent() {
+    TableIdentifier identifier = TableIdentifier.of("ns", "view");
+
+    if (requiresNamespaceCreate()) {
+      catalog().createNamespace(identifier.namespace());
+    }
+
+    View view =
+        catalog()
+            .buildView(identifier)
+            .withSchema(SCHEMA)
+            .withDefaultNamespace(identifier.namespace())
+            .withQuery("spark", "select 'a'")
+            .create();
+    replaceQuery(view, "select 'b'");
+    replaceQuery(view, "select 'c'");
+
+    // a writer reverts to 'b', version 2 of the view it read: it sets version 2 current
+    ViewVersionReplace revert =
+        (ViewVersionReplace)
+            view.replaceVersion()
+                .withSchema(SCHEMA)
+                .withDefaultNamespace(identifier.namespace())
+                .withQuery("spark", "select 'b'");
+    ViewMetadata staleRevert = revert.internalApply();
+    ViewOperations ops = ((BaseView) view).operations();
+    ViewMetadata base = ops.current();
+    assertThat(staleRevert.currentVersionId()).isEqualTo(2);
+
+    // before it commits, another writer goes back to 'a' keeping one version, then on to 'd'
+    // and 'e' keeping ten
+    View other = catalog().loadView(identifier);
+    replaceQuery(other, "select 'a'");
+    other.updateProperties().set(ViewProperties.VERSION_HISTORY_SIZE, "1").commit();
+    replaceQuery(other, "select 'd'");
+    other.updateProperties().set(ViewProperties.VERSION_HISTORY_SIZE, "10").commit();
+    replaceQuery(other, "select 'e'");
+
+    // a catalog that applies the stale writer's changes to the view as it is now (a REST server)
+    // sets the version of that id current, whatever it holds
+    Throwable thrown = catchThrowable(() -> ops.commit(base, staleRevert));
+
+    String sql = catalog().loadView(identifier).sqlFor("spark").sql();
+    if (thrown == null) {
+      assertThat(sql).as("A revert to select 'b' that succeeded").isEqualTo("select 'b'");
+    } else {
+      assertThat(sql)
+          .as("A revert to select 'b' that failed, after another writer's select 'e'")
+          .isEqualTo("select 'e'");
+    }
+  }
+
+  private static void replaceQuery(View view, String sql) {
+    view.replaceVersion()
+        .withSchema(SCHEMA)
+        .withDefaultNamespace(Namespace.of("ns"))
+        .withQuery("spark", sql)
+        .commit();
   }
 }

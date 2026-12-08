@@ -19,6 +19,7 @@
 package org.apache.iceberg.view;
 
 import java.io.Serializable;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
@@ -470,8 +471,9 @@ public interface ViewMetadata extends Serializable {
           ViewProperties.VERSION_HISTORY_SIZE,
           historySize);
 
-      // expire old versions, but keep at least the versions added in this builder and the current
-      // version
+      // expire old versions, but keep at least the versions added in this builder, the current
+      // version, and the version with the highest id: a new version takes the highest id plus one,
+      // so a view without it would give a new version the id of one it had
       int numVersions =
           ImmutableSet.builder()
               .addAll(
@@ -479,6 +481,7 @@ public interface ViewMetadata extends Serializable {
                       .map(v -> v.viewVersion().versionId())
                       .collect(Collectors.toSet()))
               .add(currentVersionId)
+              .add(Collections.max(versionsById.keySet()))
               .build()
               .size();
       int numVersionsToKeep = Math.max(numVersions, historySize);

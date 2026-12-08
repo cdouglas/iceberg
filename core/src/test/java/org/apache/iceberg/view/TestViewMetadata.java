@@ -1321,9 +1321,9 @@ public class TestViewMetadata {
         .extracting(ViewHistoryEntry::versionId)
         .isEqualTo(1);
 
-    // rebuild the metadata to expire older versions
+    // rebuild the metadata to expire older versions: the current version and the highest stay
     ViewMetadata viewMetadata = ViewMetadata.buildFrom(originalViewMetadata).build();
-    assertThat(viewMetadata.versions()).hasSize(1);
+    assertThat(viewMetadata.versions()).containsExactlyInAnyOrder(viewVersionOne, viewVersionThree);
 
     // make sure history and current version are retained
     assertThat(viewMetadata.currentVersionId()).isEqualTo(1);
@@ -1333,5 +1333,41 @@ public class TestViewMetadata {
         .element(0)
         .extracting(ViewHistoryEntry::versionId)
         .isEqualTo(1);
+  }
+
+  @Test
+  public void expiringVersionsKeepsTheHighestVersionId() {
+    Schema schema = new Schema(Types.NestedField.required(1, "x", Types.LongType.get()));
+    ViewVersion one = newViewVersion(1, "select 'a'");
+    ViewVersion two = newViewVersion(2, "select 'b'");
+
+    ViewMetadata metadata =
+        ViewMetadata.builder()
+            .setLocation("location")
+            .addSchema(schema)
+            .addVersion(one)
+            .addVersion(two)
+            .setCurrentVersionId(2)
+            .build();
+
+    // back to the first version, keeping one version: the second, the highest, stays too
+    ViewMetadata reverted =
+        ViewMetadata.buildFrom(metadata)
+            .setCurrentVersionId(1)
+            .setProperties(ImmutableMap.of(ViewProperties.VERSION_HISTORY_SIZE, "1"))
+            .build();
+    assertThat(reverted.currentVersionId()).isEqualTo(1);
+    assertThat(reverted.versions()).containsExactlyInAnyOrder(one, two);
+    assertThat(reverted.history()).extracting(ViewHistoryEntry::versionId).containsExactly(2, 1);
+
+    // a new version takes the highest id plus one, as the replace paths assign it: an id the view
+    // never had
+    int next = reverted.versions().stream().mapToInt(ViewVersion::versionId).max().getAsInt() + 1;
+    ViewMetadata replaced =
+        ViewMetadata.buildFrom(reverted)
+            .setCurrentVersion(newViewVersion(next, "select 'c'"), schema)
+            .build();
+    assertThat(replaced.currentVersionId()).isEqualTo(3);
+    assertThat(replaced.versions()).extracting(ViewVersion::versionId).containsExactly(3);
   }
 }
