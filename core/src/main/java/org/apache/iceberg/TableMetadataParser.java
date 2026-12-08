@@ -94,9 +94,11 @@ public class TableMetadataParser {
   static final String SCHEMA = "schema";
   static final String SCHEMAS = "schemas";
   static final String CURRENT_SCHEMA_ID = "current-schema-id";
+  static final String LAST_SCHEMA_ID = "last-schema-id";
   static final String PARTITION_SPEC = "partition-spec";
   static final String PARTITION_SPECS = "partition-specs";
   static final String DEFAULT_SPEC_ID = "default-spec-id";
+  static final String LAST_SPEC_ID = "last-spec-id";
   static final String LAST_PARTITION_ID = "last-partition-id";
   static final String DEFAULT_SORT_ORDER_ID = "default-sort-order-id";
   static final String SORT_ORDERS = "sort-orders";
@@ -192,6 +194,12 @@ public class TableMetadataParser {
     }
     generator.writeEndArray();
 
+    // the highest schema id assigned, only when a removed schema had it: absent, it is the highest
+    // id in the schema list
+    if (metadata.lastSchemaId() > TableMetadata.highestSchemaId(metadata.schemas())) {
+      generator.writeNumberField(LAST_SCHEMA_ID, metadata.lastSchemaId());
+    }
+
     // for older readers, continue writing the default spec as "partition-spec"
     if (metadata.formatVersion() == 1) {
       generator.writeFieldName(PARTITION_SPEC);
@@ -205,6 +213,12 @@ public class TableMetadataParser {
       PartitionSpecParser.toJson(spec, generator);
     }
     generator.writeEndArray();
+
+    // the highest spec id assigned, only when a removed spec had it: absent, it is the highest id
+    // in the spec list
+    if (metadata.lastSpecId() > TableMetadata.highestSpecId(metadata.specs())) {
+      generator.writeNumberField(LAST_SPEC_ID, metadata.lastSpecId());
+    }
 
     generator.writeNumberField(LAST_PARTITION_ID, metadata.lastAssignedPartitionId());
 
@@ -435,6 +449,10 @@ public class TableMetadataParser {
                   schema, TableMetadata.INITIAL_SPEC_ID, JsonUtil.get(PARTITION_SPEC, node)));
     }
 
+    // absent, the highest ids are those of the schemas and specs present
+    Integer lastSchemaId = JsonUtil.getIntOrNull(LAST_SCHEMA_ID, node);
+    Integer lastSpecId = JsonUtil.getIntOrNull(LAST_SPEC_ID, node);
+
     Integer lastAssignedPartitionId = JsonUtil.getIntOrNull(LAST_PARTITION_ID, node);
     if (lastAssignedPartitionId == null) {
       Preconditions.checkArgument(
@@ -570,8 +588,10 @@ public class TableMetadataParser {
         lastAssignedColumnId,
         currentSchemaId,
         schemas,
+        lastSchemaId != null ? lastSchemaId : TableMetadata.highestSchemaId(schemas),
         defaultSpecId,
         specs,
+        lastSpecId != null ? lastSpecId : TableMetadata.highestSpecId(specs),
         lastAssignedPartitionId,
         defaultSortOrderId,
         sortOrders,

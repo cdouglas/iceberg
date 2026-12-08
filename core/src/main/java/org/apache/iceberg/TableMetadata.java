@@ -254,6 +254,8 @@ public class TableMetadata implements Serializable {
   private final int defaultSpecId;
   private final List<PartitionSpec> specs;
   private final int lastAssignedPartitionId;
+  private final int lastSchemaId;
+  private final int lastSpecId;
   private final int defaultSortOrderId;
   private final List<SortOrder> sortOrders;
   private final Map<String, String> properties;
@@ -274,7 +276,10 @@ public class TableMetadata implements Serializable {
   private volatile Map<String, SnapshotRef> refs;
   private volatile boolean snapshotsLoaded;
 
-  @SuppressWarnings("checkstyle:CyclomaticComplexity")
+  /**
+   * Table metadata whose last assigned schema and spec ids are the highest ids of the schemas and
+   * specs it has, as for metadata that records none.
+   */
   TableMetadata(
       String metadataFileLocation,
       int formatVersion,
@@ -287,6 +292,67 @@ public class TableMetadata implements Serializable {
       List<Schema> schemas,
       int defaultSpecId,
       List<PartitionSpec> specs,
+      int lastAssignedPartitionId,
+      int defaultSortOrderId,
+      List<SortOrder> sortOrders,
+      Map<String, String> properties,
+      long currentSnapshotId,
+      List<Snapshot> snapshots,
+      SerializableSupplier<List<Snapshot>> snapshotsSupplier,
+      List<HistoryEntry> snapshotLog,
+      List<MetadataLogEntry> previousFiles,
+      Map<String, SnapshotRef> refs,
+      List<StatisticsFile> statisticsFiles,
+      List<PartitionStatisticsFile> partitionStatisticsFiles,
+      long nextRowId,
+      List<EncryptedKey> encryptionKeys,
+      List<MetadataUpdate> changes) {
+    this(
+        metadataFileLocation,
+        formatVersion,
+        uuid,
+        location,
+        lastSequenceNumber,
+        lastUpdatedMillis,
+        lastColumnId,
+        currentSchemaId,
+        schemas,
+        highestSchemaId(schemas),
+        defaultSpecId,
+        specs,
+        highestSpecId(specs),
+        lastAssignedPartitionId,
+        defaultSortOrderId,
+        sortOrders,
+        properties,
+        currentSnapshotId,
+        snapshots,
+        snapshotsSupplier,
+        snapshotLog,
+        previousFiles,
+        refs,
+        statisticsFiles,
+        partitionStatisticsFiles,
+        nextRowId,
+        encryptionKeys,
+        changes);
+  }
+
+  @SuppressWarnings("checkstyle:CyclomaticComplexity")
+  TableMetadata(
+      String metadataFileLocation,
+      int formatVersion,
+      String uuid,
+      String location,
+      long lastSequenceNumber,
+      long lastUpdatedMillis,
+      int lastColumnId,
+      int currentSchemaId,
+      List<Schema> schemas,
+      int lastSchemaId,
+      int defaultSpecId,
+      List<PartitionSpec> specs,
+      int lastSpecId,
       int lastAssignedPartitionId,
       int defaultSortOrderId,
       List<SortOrder> sortOrders,
@@ -331,6 +397,16 @@ public class TableMetadata implements Serializable {
         metadataFileLocation == null || changes.isEmpty(),
         "Cannot create TableMetadata with a metadata location and changes");
     Preconditions.checkArgument(encryptionKeys != null, "Encryption keys cannot be null");
+    Preconditions.checkArgument(
+        lastSchemaId >= highestSchemaId(schemas),
+        "Invalid last schema id: %s < %s (highest schema id)",
+        lastSchemaId,
+        highestSchemaId(schemas));
+    Preconditions.checkArgument(
+        lastSpecId >= highestSpecId(specs),
+        "Invalid last spec id: %s < %s (highest spec id)",
+        lastSpecId,
+        highestSpecId(specs));
 
     this.metadataFileLocation = metadataFileLocation;
     this.formatVersion = formatVersion;
@@ -344,6 +420,8 @@ public class TableMetadata implements Serializable {
     this.specs = specs;
     this.defaultSpecId = defaultSpecId;
     this.lastAssignedPartitionId = lastAssignedPartitionId;
+    this.lastSchemaId = lastSchemaId;
+    this.lastSpecId = lastSpecId;
     this.defaultSortOrderId = defaultSortOrderId;
     this.sortOrders = sortOrders;
     this.properties = properties;
@@ -457,6 +535,14 @@ public class TableMetadata implements Serializable {
     return currentSchemaId;
   }
 
+  /**
+   * Returns the highest schema id the table has assigned, which may be a removed schema's: a new
+   * schema takes an id past it.
+   */
+  public int lastSchemaId() {
+    return lastSchemaId;
+  }
+
   public PartitionSpec spec() {
     return specsById.get(defaultSpecId);
   }
@@ -475,6 +561,14 @@ public class TableMetadata implements Serializable {
 
   public int lastAssignedPartitionId() {
     return lastAssignedPartitionId;
+  }
+
+  /**
+   * Returns the highest partition spec id the table has assigned, which may be a removed spec's: a
+   * new spec takes an id past it.
+   */
+  public int lastSpecId() {
+    return lastSpecId;
   }
 
   public int defaultSpecId() {
@@ -765,6 +859,14 @@ public class TableMetadata implements Serializable {
     return new Builder(this).upgradeFormatVersion(newFormatVersion).build();
   }
 
+  static int highestSchemaId(List<Schema> schemas) {
+    return schemas.stream().mapToInt(Schema::schemaId).max().orElse(-1);
+  }
+
+  static int highestSpecId(List<PartitionSpec> specs) {
+    return specs.stream().mapToInt(PartitionSpec::specId).max().orElse(-1);
+  }
+
   private static PartitionSpec updateSpecSchema(Schema schema, PartitionSpec partitionSpec) {
     PartitionSpec.Builder specBuilder =
         PartitionSpec.builderFor(schema).withSpecId(partitionSpec.specId());
@@ -919,6 +1021,8 @@ public class TableMetadata implements Serializable {
     private int defaultSpecId;
     private List<PartitionSpec> specs;
     private int lastAssignedPartitionId;
+    private int lastSchemaId;
+    private int lastSpecId;
     private int defaultSortOrderId;
     private List<SortOrder> sortOrders;
     private final Map<String, String> properties;
@@ -962,7 +1066,9 @@ public class TableMetadata implements Serializable {
       this.lastSequenceNumber = INITIAL_SEQUENCE_NUMBER;
       this.uuid = UUID.randomUUID().toString();
       this.schemas = Lists.newArrayList();
+      this.lastSchemaId = -1;
       this.specs = Lists.newArrayList();
+      this.lastSpecId = -1;
       this.sortOrders = Lists.newArrayList();
       this.properties = Maps.newHashMap();
       this.snapshots = Lists.newArrayList();
@@ -993,8 +1099,10 @@ public class TableMetadata implements Serializable {
       this.lastColumnId = base.lastColumnId;
       this.currentSchemaId = base.currentSchemaId;
       this.schemas = Lists.newArrayList(base.schemas);
+      this.lastSchemaId = base.lastSchemaId;
       this.defaultSpecId = base.defaultSpecId;
       this.specs = Lists.newArrayList(base.specs);
+      this.lastSpecId = base.lastSpecId;
       this.lastAssignedPartitionId = base.lastAssignedPartitionId;
       this.defaultSortOrderId = base.defaultSortOrderId;
       this.sortOrders = Lists.newArrayList(base.sortOrders);
@@ -1613,8 +1721,10 @@ public class TableMetadata implements Serializable {
           lastColumnId,
           currentSchemaId,
           ImmutableList.copyOf(schemas),
+          lastSchemaId,
           defaultSpecId,
           ImmutableList.copyOf(specs),
+          lastSpecId,
           lastAssignedPartitionId,
           defaultSortOrderId,
           ImmutableList.copyOf(sortOrders),
@@ -1669,6 +1779,7 @@ public class TableMetadata implements Serializable {
       if (!schemaFound) {
         schemas.add(newSchema);
         schemasById.put(newSchema.schemaId(), newSchema);
+        this.lastSchemaId = Math.max(lastSchemaId, newSchema.schemaId());
       }
 
       changes.add(new MetadataUpdate.AddSchema(newSchema));
@@ -1679,8 +1790,10 @@ public class TableMetadata implements Serializable {
     }
 
     private int reuseOrCreateNewSchemaId(Schema newSchema) {
-      // if the schema already exists, use its id; otherwise use the highest id + 1
-      int newSchemaId = currentSchemaId;
+      // if the schema already exists, use its id; otherwise use 1 more than the highest id the
+      // table has assigned, which a removed schema may have had, so that an id never names two
+      // schemas
+      int newSchemaId = Math.max(currentSchemaId, lastSchemaId + 1);
       for (Schema schema : schemas) {
         if (schema.sameSchema(newSchema)) {
           return schema.schemaId();
@@ -1716,6 +1829,7 @@ public class TableMetadata implements Serializable {
           Math.max(lastAssignedPartitionId, newSpec.lastAssignedFieldId());
       specs.add(newSpec);
       specsById.put(newSpecId, newSpec);
+      this.lastSpecId = Math.max(lastSpecId, newSpecId);
 
       changes.add(new MetadataUpdate.AddPartitionSpec(newSpec));
 
@@ -1725,8 +1839,9 @@ public class TableMetadata implements Serializable {
     }
 
     private int reuseOrCreateNewSpecId(PartitionSpec newSpec) {
-      // if the spec already exists, use the same ID. otherwise, use 1 more than the highest ID.
-      int newSpecId = INITIAL_SPEC_ID;
+      // if the spec already exists, use the same ID. otherwise, use 1 more than the highest ID the
+      // table has assigned, which a removed spec may have had, so that an id never names two specs
+      int newSpecId = Math.max(INITIAL_SPEC_ID, lastSpecId + 1);
       for (PartitionSpec spec : specs) {
         if (newSpec.compatibleWith(spec)) {
           return spec.specId();

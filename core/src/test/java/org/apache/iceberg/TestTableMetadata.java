@@ -2069,6 +2069,150 @@ public class TestTableMetadata {
     assertThat(meta.changes()).anyMatch(u -> u instanceof MetadataUpdate.RemoveSchemas);
   }
 
+  /** Schemas 0, 1 and 2, with schema 0 current again. */
+  private static TableMetadata backOnTheFirstOfThreeSchemas() {
+    Schema first = new Schema(Types.NestedField.required(1, "x", Types.LongType.get()));
+    TableMetadata meta =
+        TableMetadata.newTableMetadata(
+            first, PartitionSpec.unpartitioned(), TEST_LOCATION, ImmutableMap.of());
+    meta =
+        TableMetadata.buildFrom(meta)
+            .setCurrentSchema(
+                new Schema(
+                    Types.NestedField.required(1, "x", Types.LongType.get()),
+                    Types.NestedField.optional(2, "y", Types.LongType.get())),
+                2)
+            .build();
+    meta =
+        TableMetadata.buildFrom(meta)
+            .setCurrentSchema(
+                new Schema(
+                    Types.NestedField.required(1, "x", Types.LongType.get()),
+                    Types.NestedField.optional(2, "y", Types.LongType.get()),
+                    Types.NestedField.optional(3, "z", Types.LongType.get())),
+                3)
+            .build();
+    return TableMetadata.buildFrom(meta).setCurrentSchema(0).build();
+  }
+
+  @Test
+  public void testNewSchemaNeverTakesARemovedSchemasId() {
+    TableMetadata meta = backOnTheFirstOfThreeSchemas();
+    assertThat(meta.schemasById().keySet()).containsExactlyInAnyOrder(0, 1, 2);
+    assertThat(meta.lastSchemaId()).isEqualTo(2);
+
+    TableMetadata removed =
+        TableMetadata.buildFrom(meta).removeSchemas(Sets.newHashSet(1, 2)).build();
+
+    assertThat(removed.schemasById().keySet()).containsExactly(0);
+    assertThat(removed.lastSchemaId()).as("The highest id assigned stays").isEqualTo(2);
+    assertThat(removed.changes())
+        .filteredOn(MetadataUpdate.RemoveSchemas.class::isInstance)
+        .singleElement()
+        .isInstanceOfSatisfying(
+            MetadataUpdate.RemoveSchemas.class,
+            update -> assertThat(update.schemaIds()).containsExactlyInAnyOrder(1, 2));
+
+    TableMetadata updated =
+        TableMetadata.buildFrom(removed)
+            .setCurrentSchema(
+                new Schema(Types.NestedField.required(1, "renamed", Types.LongType.get())), 3)
+            .build();
+    assertThat(updated.currentSchemaId())
+        .as("A new schema must not take the id of a schema the table had")
+        .isEqualTo(3);
+    assertThat(updated.lastSchemaId()).isEqualTo(3);
+  }
+
+  @Test
+  public void testNewSpecNeverTakesARemovedSpecsId() {
+    Schema schema =
+        new Schema(
+            Types.NestedField.required(1, "x", Types.LongType.get()),
+            Types.NestedField.required(2, "y", Types.LongType.get()));
+    TableMetadata meta =
+        TableMetadata.newTableMetadata(
+            schema, PartitionSpec.unpartitioned(), TEST_LOCATION, ImmutableMap.of());
+    meta =
+        TableMetadata.buildFrom(meta)
+            .setDefaultPartitionSpec(PartitionSpec.builderFor(schema).identity("x").build())
+            .build();
+    meta = TableMetadata.buildFrom(meta).setDefaultPartitionSpec(0).build();
+    assertThat(meta.specsById().keySet()).containsExactlyInAnyOrder(0, 1);
+    assertThat(meta.lastSpecId()).isEqualTo(1);
+
+    TableMetadata removed = TableMetadata.buildFrom(meta).removeSpecs(Sets.newHashSet(1)).build();
+
+    assertThat(removed.specsById().keySet()).containsExactly(0);
+    assertThat(removed.lastSpecId()).as("The highest id assigned stays").isEqualTo(1);
+
+    TableMetadata updated =
+        TableMetadata.buildFrom(removed)
+            .setDefaultPartitionSpec(PartitionSpec.builderFor(schema).identity("y").build())
+            .build();
+    assertThat(updated.defaultSpecId())
+        .as("A new spec must not take the id of a spec the table had")
+        .isEqualTo(2);
+    assertThat(updated.lastSpecId()).isEqualTo(2);
+  }
+
+  @Test
+  public void testLastAssignedIdsSurviveJsonOnlyWhenAboveTheHighestPresent() {
+    TableMetadata meta = backOnTheFirstOfThreeSchemas();
+    meta =
+        TableMetadata.buildFrom(meta)
+            .setDefaultPartitionSpec(PartitionSpec.builderFor(meta.schema()).identity("x").build())
+            .build();
+    meta = TableMetadata.buildFrom(meta).setDefaultPartitionSpec(0).build();
+
+    String json = TableMetadataParser.toJson(meta);
+    assertThat(json)
+        .as("The ids of the schemas and specs present say the highest assigned")
+        .doesNotContain(TableMetadataParser.LAST_SCHEMA_ID)
+        .doesNotContain(TableMetadataParser.LAST_SPEC_ID);
+    TableMetadata parsed = TableMetadataParser.fromJson(json);
+    assertThat(parsed.lastSchemaId()).isEqualTo(2);
+    assertThat(parsed.lastSpecId()).isEqualTo(1);
+
+    TableMetadata removed =
+        TableMetadata.buildFrom(meta)
+            .removeSchemas(Sets.newHashSet(1, 2))
+            .removeSpecs(Sets.newHashSet(1))
+            .build();
+    String removedJson = TableMetadataParser.toJson(removed);
+    assertThat(removedJson)
+        .contains("\"" + TableMetadataParser.LAST_SCHEMA_ID + "\":2")
+        .contains("\"" + TableMetadataParser.LAST_SPEC_ID + "\":1");
+    TableMetadata reparsed = TableMetadataParser.fromJson(removedJson);
+    assertThat(reparsed.lastSchemaId()).isEqualTo(2);
+    assertThat(reparsed.lastSpecId()).isEqualTo(1);
+    assertThat(TableMetadataParser.toJson(reparsed)).isEqualTo(removedJson);
+  }
+
+  @Test
+  public void testLastAssignedIdsBelowTheHighestPresentAreRefused() {
+    TableMetadata meta = backOnTheFirstOfThreeSchemas();
+    String json = TableMetadataParser.toJson(meta);
+    String schemasField = "\"" + TableMetadataParser.SCHEMAS + "\":";
+
+    assertThatThrownBy(
+            () ->
+                TableMetadataParser.fromJson(
+                    json.replace(
+                        schemasField,
+                        "\"" + TableMetadataParser.LAST_SCHEMA_ID + "\":1," + schemasField)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Invalid last schema id: 1 < 2 (highest schema id)");
+    assertThatThrownBy(
+            () ->
+                TableMetadataParser.fromJson(
+                    json.replace(
+                        schemasField,
+                        "\"" + TableMetadataParser.LAST_SPEC_ID + "\":-1," + schemasField)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Invalid last spec id: -1 < 0 (highest spec id)");
+  }
+
   @Test
   public void testAddSnapshotWithStaleSequenceNumberIsRetryable() {
     TableMetadata base =

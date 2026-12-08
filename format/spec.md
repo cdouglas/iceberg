@@ -351,7 +351,7 @@ Default values are attributes of fields in schemas and serialized with fields in
 
 Schemas may be evolved by type promotion or adding, deleting, renaming, or reordering fields in structs (both nested structs and the top-level schema’s struct).
 
-Evolution applies changes to the table's current schema to produce a new schema that is identified by a unique schema ID, is added to the table's list of schemas, and is set as the table's current schema.
+Evolution applies changes to the table's current schema to produce a new schema that is identified by a unique schema ID, is added to the table's list of schemas, and is set as the table's current schema. A new schema's ID is higher than the table's `last-schema-id`: no schema the table has had, removed ones included, had it.
 
 Valid primitive type promotions are:
 
@@ -623,7 +623,7 @@ Notes:
 
 Table partitioning can be evolved by adding, removing, renaming, or reordering partition spec fields.
 
-Changing a partition spec produces a new spec identified by a unique spec ID that is added to the table's list of partition specs and may be set as the table's default spec.
+Changing a partition spec produces a new spec identified by a unique spec ID that is added to the table's list of partition specs and may be set as the table's default spec. A new spec's ID is higher than the table's `last-spec-id`: no spec the table has had, removed ones included, had it.
 
 When evolving a spec, changes should not cause partition field IDs to change because the partition field IDs are used as the partition tuple field IDs in manifest files.
 
@@ -1152,9 +1152,11 @@ Table metadata consists of the following fields:
     | _required_ |            |            | **`schema`**                | The table’s current schema. (**Deprecated**: use `schemas` and `current-schema-id` instead) |
     | _optional_ | _required_ | _required_ | **`schemas`**               | A list of schemas, stored as objects with `schema-id`. |
     | _optional_ | _required_ | _required_ | **`current-schema-id`**     | ID of the table’s current schema. |
+    | _optional_ | _optional_ | _optional_ | **`last-schema-id`**        | An integer; the highest assigned schema ID for the table, written only when it is higher than every ID in `schemas` (a removed schema had it). When absent, it is the highest ID in `schemas`, and it must not be lower. A new schema takes an ID higher than this one, so that an ID never names two schemas, even after schemas are removed. |
     | _required_ |            |            | **`partition-spec`**        | The table’s current partition spec, stored as only fields. (**Deprecated**: use `partition-specs` and `default-spec-id` instead) Note that this is used by writers to partition data, but is not used when reading because reads use the specs stored in manifest files. |
     | _optional_ | _required_ | _required_ | **`partition-specs`**       | A list of partition specs, stored as full partition spec objects. |
     | _optional_ | _required_ | _required_ | **`default-spec-id`**       | ID of the "current" spec that writers should use by default. |
+    | _optional_ | _optional_ | _optional_ | **`last-spec-id`**          | An integer; the highest assigned partition spec ID for the table, written only when it is higher than every ID in `partition-specs` (a removed spec had it). When absent, it is the highest ID in `partition-specs`, and it must not be lower. A new spec takes an ID higher than this one, so that an ID never names two specs, even after specs are removed. |
     | _optional_ | _required_ | _required_ | **`last-partition-id`**     | An integer; the highest assigned partition field ID across all partition specs for the table. This is used to ensure partition fields are always assigned an unused ID when evolving specs. |
     | _optional_ | _optional_ | _optional_ | **`properties`**            | A string to string map of table properties. This is used to control settings that affect reading and writing and is not intended to be used for arbitrary metadata. For example, `commit.retry.num-retries` is used to control the number of commit retries. |
     | _optional_ | _optional_ | _optional_ | **`current-snapshot-id`**   | `long` ID of the current table snapshot; must be the same as the current ID of the `main` branch in `refs`. |
@@ -1180,9 +1182,11 @@ Table metadata consists of the following fields:
     |            | **`schema`**                | The table’s current schema. (**Deprecated**: use `schemas` and `current-schema-id` instead) |
     | _required_ | **`schemas`**               | A list of schemas, stored as objects with `schema-id`. |
     | _required_ | **`current-schema-id`**     | ID of the table's current schema. |
+    | _optional_ | **`last-schema-id`**        | An integer; the highest assigned schema ID for the table, written only when it is higher than every ID in `schemas` (a removed schema had it). When absent, it is the highest ID in `schemas`, and it must not be lower. A new schema takes an ID higher than this one, so that an ID never names two schemas, even after schemas are removed. |
     |            | **`partition-spec`**        | The table’s current partition spec, stored as only fields. Note that this is used by writers to partition data, but is not used when reading because reads use the specs stored in manifest files. (**Deprecated**: use `partition-specs` and `default-spec-id` instead) |
     | _required_ | **`partition-specs`**       | A list of partition specs, stored as full partition spec objects. |
     | _required_ | **`default-spec-id`**       | ID of the "current" spec that writers should use by default. |
+    | _optional_ | **`last-spec-id`**          | An integer; the highest assigned partition spec ID for the table, written only when it is higher than every ID in `partition-specs` (a removed spec had it). When absent, it is the highest ID in `partition-specs`, and it must not be lower. A new spec takes an ID higher than this one, so that an ID never names two specs, even after specs are removed. |
     | _required_ | **`last-partition-id`**     | An integer; the highest assigned partition field ID across all partition specs for the table. This is used to ensure partition fields are always assigned an unused ID when evolving specs. |
     | _optional_ | **`properties`**            | A string to string map of table properties. This is used to control settings that affect reading and writing and is not intended to be used for arbitrary metadata. For example, `commit.retry.num-retries` is used to control the number of commit retries. |
     | _optional_ | **`current-snapshot-id`**   | `long` ID of the current table snapshot; must be the same as the current ID of the `main` branch in `refs`. |
@@ -1785,9 +1789,11 @@ A metadata JSON file may be compressed with [GZIP](https://datatracker.ietf.org/
 |**`schema`**|`JSON schema (object)`|`See above, read schemas instead`|
 |**`schemas`**|`JSON schemas (list of objects)`|`See above`|
 |**`current-schema-id`**|`JSON int`|`0`|
+|**`last-schema-id`**|`JSON int`|`3`|
 |**`partition-spec`**|`JSON partition fields (list)`|`See above, read partition-specs instead`|
 |**`partition-specs`**|`JSON partition specs (list of objects)`|`See above`|
 |**`default-spec-id`**|`JSON int`|`0`|
+|**`last-spec-id`**|`JSON int`|`2`|
 |**`last-partition-id`**|`JSON int`|`1000`|
 |**`properties`**|`JSON object: {`<br />&nbsp;&nbsp;`"<key>": "<val>",`<br />&nbsp;&nbsp;`...`<br />`}`|`{`<br />&nbsp;&nbsp;`"write.format.default": "avro",`<br />&nbsp;&nbsp;`"commit.retry.num-retries": "4"`<br />`}`|
 |**`current-snapshot-id`**|`JSON long`|`3051729675574597004`|

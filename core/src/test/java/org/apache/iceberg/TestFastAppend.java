@@ -31,6 +31,7 @@ import java.util.stream.Collectors;
 import org.apache.iceberg.ManifestEntry.Status;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.ValidationException;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
@@ -717,6 +718,40 @@ public class TestFastAppend extends TestBase {
     assertThatThrownBy(append::commit)
         .isInstanceOf(ValidationException.class)
         .hasMessageEndingWith("its partition spec 0 was removed concurrently");
+    table.refresh();
+    assertThat(table.currentSnapshot()).isNull();
+  }
+
+  @TestTemplate
+  public void testAppendAfterConcurrentSpecRemovalNeverCommitsUnderANewSpec() {
+    assumeThat(formatVersion)
+        .as("v1 keeps a removed partition field as a void transform")
+        .isGreaterThan(1);
+    table.updateSpec().addField("id").commit();
+    PartitionSpec byId = table.spec();
+    DataFile file =
+        DataFiles.builder(byId)
+            .withPath("/path/to/data-id-1.parquet")
+            .withFileSizeInBytes(10)
+            .withPartitionPath("data_bucket=0/id=1")
+            .withRecordCount(1)
+            .build();
+    AppendFiles append = table.newFastAppend().appendFile(file);
+
+    // another writer goes back to the first spec, expires with metadata cleanup and adds a spec
+    Table other = TestTables.load(tableDir, "test");
+    other.updateSpec().removeField("id").commit();
+    other.expireSnapshots().cleanExpiredMetadata(true).commit();
+    other.updateSpec().addField(Expressions.bucket("id", 8)).commit();
+    assertThat(other.specs()).containsOnlyKeys(0, 2);
+
+    // the file's spec is gone: had the new spec taken its id, the file would be committed under it,
+    // its partition read with bucket[8](id), and a scan of id = 1 would miss it
+    assertThatThrownBy(append::commit)
+        .isInstanceOf(ValidationException.class)
+        .hasMessage(
+            "Cannot commit files of partition spec %s: the spec was removed concurrently",
+            byId.specId());
     table.refresh();
     assertThat(table.currentSnapshot()).isNull();
   }
