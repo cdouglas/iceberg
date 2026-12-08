@@ -77,6 +77,15 @@ public interface ViewMetadata extends Serializable {
 
   List<ViewVersion> versions();
 
+  /**
+   * Returns the highest version id the view has assigned, which may be an expired version's: a new
+   * version takes an id past it.
+   */
+  @Value.Default
+  default int lastVersionId() {
+    return Builder.highestVersionId(versions());
+  }
+
   List<ViewHistoryEntry> history();
 
   Map<String, String> properties();
@@ -132,6 +141,11 @@ public interface ViewMetadata extends Serializable {
         formatVersion() > 0 && formatVersion() <= ViewMetadata.SUPPORTED_VIEW_FORMAT_VERSION,
         "Unsupported format version: %s",
         formatVersion());
+    Preconditions.checkArgument(
+        lastVersionId() >= Builder.highestVersionId(versions()),
+        "Invalid last version id: %s < %s (highest version id)",
+        lastVersionId(),
+        Builder.highestVersionId(versions()));
   }
 
   static Builder builder() {
@@ -152,6 +166,7 @@ public interface ViewMetadata extends Serializable {
     private final List<MetadataUpdate> changes;
     private int formatVersion = DEFAULT_VIEW_FORMAT_VERSION;
     private int currentVersionId;
+    private int lastVersionId = -1;
     private String location;
     private String uuid;
     private String metadataLocation;
@@ -187,6 +202,7 @@ public interface ViewMetadata extends Serializable {
       this.changes = Lists.newArrayList();
       this.formatVersion = base.formatVersion();
       this.currentVersionId = base.currentVersionId();
+      this.lastVersionId = base.lastVersionId();
       this.location = base.location();
       this.uuid = base.uuid();
       this.metadataLocation = null;
@@ -317,6 +333,7 @@ public interface ViewMetadata extends Serializable {
 
       versions.add(version);
       versionsById.put(version.versionId(), version);
+      this.lastVersionId = Math.max(lastVersionId, version.versionId());
 
       if (null != lastAddedSchemaId && version.schemaId() == lastAddedSchemaId) {
         changes.add(
@@ -332,8 +349,10 @@ public interface ViewMetadata extends Serializable {
     }
 
     private int reuseOrCreateNewViewVersionId(ViewVersion viewVersion) {
-      // if the view version already exists, use its id; otherwise use the highest id + 1
-      int newVersionId = viewVersion.versionId();
+      // if the view version already exists, use its id; otherwise use 1 more than the highest id
+      // the view has assigned, which an expired version may have had, so that an id never names
+      // two versions
+      int newVersionId = Math.max(viewVersion.versionId(), lastVersionId + 1);
       for (ViewVersion version : versions) {
         if (sameViewVersion(version, viewVersion)) {
           return version.versionId();
@@ -503,10 +522,15 @@ public interface ViewMetadata extends Serializable {
           schemas,
           currentVersionId,
           retainedVersions,
+          lastVersionId,
           retainedHistory,
           properties,
           changes,
           metadataLocation);
+    }
+
+    static int highestVersionId(List<ViewVersion> versions) {
+      return versions.stream().mapToInt(ViewVersion::versionId).max().orElse(-1);
     }
 
     @VisibleForTesting

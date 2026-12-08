@@ -290,6 +290,7 @@ public class TestViewMetadataParser {
             ImmutableList.of(TEST_SCHEMA),
             1,
             ImmutableList.of(viewVersion),
+            1,
             ImmutableList.of(
                 ImmutableViewHistoryEntry.builder().versionId(1).timestampMillis(4353).build()),
             ImmutableMap.of("some-key", "some-value"),
@@ -448,5 +449,67 @@ public class TestViewMetadataParser {
         .ignoringFieldsOfTypes(Schema.class)
         .ignoringFields("changes")
         .isEqualTo(viewMetadata);
+  }
+
+  @Test
+  public void lastVersionIdIsWrittenOnlyWhenAboveTheHighestPresent() {
+    ViewVersion one =
+        ImmutableViewVersion.builder()
+            .versionId(1)
+            .timestampMillis(4353L)
+            .summary(ImmutableMap.of("user", "some-user"))
+            .schemaId(0)
+            .defaultNamespace(Namespace.of("ns"))
+            .addRepresentations(
+                ImmutableSQLViewRepresentation.builder().sql("select 'a'").dialect("spark").build())
+            .build();
+    ViewVersion two =
+        ImmutableViewVersion.builder()
+            .from(one)
+            .versionId(2)
+            .representations(
+                ImmutableList.of(
+                    ImmutableSQLViewRepresentation.builder()
+                        .sql("select 'b'")
+                        .dialect("spark")
+                        .build()))
+            .build();
+    ViewMetadata metadata =
+        ViewMetadata.builder()
+            .setLocation("location")
+            .addSchema(TEST_SCHEMA)
+            .addVersion(one)
+            .addVersion(two)
+            .setCurrentVersionId(2)
+            .build();
+
+    String json = ViewMetadataParser.toJson(metadata);
+    assertThat(json).doesNotContain(ViewMetadataParser.LAST_VERSION_ID);
+    assertThat(ViewMetadataParser.fromJson(json).lastVersionId()).isEqualTo(2);
+
+    ViewMetadata expired =
+        ViewMetadata.buildFrom(metadata)
+            .setCurrentVersionId(1)
+            .setProperties(ImmutableMap.of(ViewProperties.VERSION_HISTORY_SIZE, "1"))
+            .build();
+    String expiredJson = ViewMetadataParser.toJson(expired);
+    assertThat(expiredJson).contains("\"" + ViewMetadataParser.LAST_VERSION_ID + "\":2");
+    ViewMetadata parsed = ViewMetadataParser.fromJson(expiredJson);
+    assertThat(parsed.versions()).containsExactly(one);
+    assertThat(parsed.lastVersionId()).isEqualTo(2);
+    assertThat(ViewMetadataParser.toJson(parsed)).isEqualTo(expiredJson);
+
+    assertThatThrownBy(
+            () ->
+                ViewMetadataParser.fromJson(
+                    json.replace(
+                        "\"" + ViewMetadataParser.VERSIONS + "\":",
+                        "\""
+                            + ViewMetadataParser.LAST_VERSION_ID
+                            + "\":1,\""
+                            + ViewMetadataParser.VERSIONS
+                            + "\":")))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Invalid last version id: 1 < 2 (highest version id)");
   }
 }

@@ -49,6 +49,7 @@ public class ViewMetadataParser {
   static final String LOCATION = "location";
   static final String CURRENT_VERSION_ID = "current-version-id";
   static final String VERSIONS = "versions";
+  static final String LAST_VERSION_ID = "last-version-id";
   static final String VERSION_LOG = "version-log";
   static final String PROPERTIES = "properties";
   static final String SCHEMAS = "schemas";
@@ -87,6 +88,12 @@ public class ViewMetadataParser {
       ViewVersionParser.toJson(version, gen);
     }
     gen.writeEndArray();
+
+    // the highest version id assigned, only when an expired version had it: absent, it is the
+    // highest id in the version list
+    if (metadata.lastVersionId() > ViewMetadata.Builder.highestVersionId(metadata.versions())) {
+      gen.writeNumberField(LAST_VERSION_ID, metadata.lastVersionId());
+    }
 
     gen.writeArrayFieldStart(VERSION_LOG);
     for (ViewHistoryEntry viewHistoryEntry : metadata.history()) {
@@ -140,6 +147,9 @@ public class ViewMetadataParser {
       versions.add(ViewVersionParser.fromJson(versionNode));
     }
 
+    // absent, the highest id is that of the versions present
+    Integer lastVersionId = JsonUtil.getIntOrNull(LAST_VERSION_ID, json);
+
     JsonNode versionLogNode = JsonUtil.get(VERSION_LOG, json);
     Preconditions.checkArgument(
         versionLogNode.isArray(), "Cannot parse version-log from non-array: %s", versionLogNode);
@@ -156,6 +166,7 @@ public class ViewMetadataParser {
         schemas,
         currentVersionId,
         versions,
+        lastVersionId != null ? lastVersionId : ViewMetadata.Builder.highestVersionId(versions),
         historyEntries,
         properties,
         ImmutableList.of(),

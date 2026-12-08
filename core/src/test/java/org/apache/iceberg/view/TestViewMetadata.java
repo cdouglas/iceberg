@@ -1334,4 +1334,40 @@ public class TestViewMetadata {
         .extracting(ViewHistoryEntry::versionId)
         .isEqualTo(1);
   }
+
+  @Test
+  public void aNewVersionNeverTakesAnExpiredVersionsId() {
+    Schema schema = new Schema(Types.NestedField.required(1, "x", Types.LongType.get()));
+    ViewVersion one = newViewVersion(1, "select 'a'");
+    ViewVersion two = newViewVersion(2, "select 'b'");
+
+    ViewMetadata metadata =
+        ViewMetadata.builder()
+            .setLocation("location")
+            .addSchema(schema)
+            .addVersion(one)
+            .addVersion(two)
+            .setCurrentVersionId(2)
+            .build();
+    assertThat(metadata.lastVersionId()).isEqualTo(2);
+
+    // back to the first version, keeping one version: the second expires
+    ViewMetadata reverted =
+        ViewMetadata.buildFrom(metadata)
+            .setCurrentVersionId(1)
+            .setProperties(ImmutableMap.of(ViewProperties.VERSION_HISTORY_SIZE, "1"))
+            .build();
+    assertThat(reverted.currentVersionId()).isEqualTo(1);
+    assertThat(reverted.versions()).containsExactly(one);
+    assertThat(reverted.lastVersionId()).as("The highest id assigned stays").isEqualTo(2);
+
+    // a new version takes the highest id present plus one, as the replace paths assign it, and the
+    // builder moves it past the highest id assigned: an id the view never had
+    ViewMetadata replaced =
+        ViewMetadata.buildFrom(reverted)
+            .setCurrentVersion(newViewVersion(2, "select 'c'"), schema)
+            .build();
+    assertThat(replaced.currentVersionId()).isEqualTo(3);
+    assertThat(replaced.lastVersionId()).isEqualTo(3);
+  }
 }

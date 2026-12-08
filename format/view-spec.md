@@ -61,6 +61,7 @@ The view version metadata file has the following fields:
 | _required_  | `schemas`            | A list of known schemas |
 | _required_  | `current-version-id` | ID of the current version of the view (`version-id`) |
 | _required_  | `versions`           | A list of known [versions](#versions) of the view [1] |
+| _optional_  | `last-version-id`    | The highest `version-id` assigned, written only when it is higher than every `version-id` in `versions` (an expired version had it). When absent, it is the highest `version-id` in `versions`, and it must not be lower. A new version takes an ID higher than this one, so that an ID never names two versions |
 | _required_  | `version-log`        | A list of [version log](#version-log) entries with the timestamp and `version-id` for every change to `current-version-id` |
 | _optional_  | `properties`         | A string to string map of view properties [2] |
 
