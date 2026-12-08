@@ -31,6 +31,7 @@ import java.util.stream.Collectors;
 import org.apache.iceberg.ManifestEntry.Status;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.ValidationException;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
@@ -719,6 +720,42 @@ public class TestFastAppend extends TestBase {
         .hasMessageEndingWith("its partition spec 0 was removed concurrently");
     table.refresh();
     assertThat(table.currentSnapshot()).isNull();
+  }
+
+  @TestTemplate
+  public void testAppendAfterConcurrentSpecRemovalAndNewSpecKeepsTheFilesSpec() {
+    assumeThat(formatVersion)
+        .as("v1 keeps a removed partition field as a void transform")
+        .isGreaterThan(1);
+    table.updateSpec().addField("id").commit();
+    PartitionSpec byId = table.spec();
+    DataFile file =
+        DataFiles.builder(byId)
+            .withPath("/path/to/data-id-1.parquet")
+            .withFileSizeInBytes(10)
+            .withPartitionPath("data_bucket=0/id=1")
+            .withRecordCount(1)
+            .build();
+    AppendFiles append = table.newFastAppend().appendFile(file);
+
+    // another writer goes back to the first spec, expires with metadata cleanup and adds a spec
+    Table other = TestTables.load(tableDir, "test");
+    other.updateSpec().removeField("id").commit();
+    other.expireSnapshots().cleanExpiredMetadata(true).commit();
+    other.updateSpec().addField(Expressions.bucket("id", 8)).commit();
+
+    append.commit();
+
+    table.refresh();
+    ManifestFile manifest =
+        Iterables.getOnlyElement(table.currentSnapshot().allManifests(table.io()));
+    assertThat(table.specs().get(manifest.partitionSpecId()).compatibleWith(byId))
+        .as("The file must be committed under the spec it was written for")
+        .isTrue();
+    assertThat(table.newScan().filter(Expressions.equal("id", 1)).planFiles())
+        .as("A scan of its partition must find the file")
+        .extracting(task -> task.file().location())
+        .containsExactly(file.location());
   }
 
   /** Table operations that run another writer's commit just before their first commit. */

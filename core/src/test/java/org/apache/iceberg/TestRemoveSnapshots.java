@@ -1802,6 +1802,43 @@ public class TestRemoveSnapshots extends TestBase {
   }
 
   @TestTemplate
+  public void testRemoveSchemasNeverFreesTheHighestSchemaId() {
+    table.updateSchema().addColumn("extra_col", Types.StringType.get()).commit();
+    table.updateSchema().deleteColumn("extra_col").commit();
+    assertThat(table.schema().schemaId())
+        .as("Dropping the column makes the first schema current again")
+        .isEqualTo(0);
+
+    removeSnapshots(table).cleanExpiredMetadata(true).commit();
+
+    assertThat(table.schemas()).as("The highest schema id must stay").containsKey(1);
+    table.updateSchema().renameColumn("data", "payload").commit();
+    assertThat(table.schema().schemaId())
+        .as("A new schema must not take the id of a schema the table had")
+        .isEqualTo(2);
+  }
+
+  @TestTemplate
+  public void testRemoveSpecsNeverFreesTheHighestSpecId() {
+    assumeThat(formatVersion)
+        .as("v1 keeps a removed partition field as a void transform")
+        .isGreaterThan(1);
+    table.updateSpec().addField("id").commit();
+    table.updateSpec().removeField("id").commit();
+    assertThat(table.spec().specId())
+        .as("Removing the field makes the first spec the default again")
+        .isEqualTo(0);
+
+    removeSnapshots(table).cleanExpiredMetadata(true).commit();
+
+    assertThat(table.specs()).as("The highest spec id must stay").containsKey(1);
+    table.updateSpec().addField(Expressions.bucket("id", 8)).commit();
+    assertThat(table.spec().specId())
+        .as("A new spec must not take the id of a spec the table had")
+        .isEqualTo(2);
+  }
+
+  @TestTemplate
   public void testNoSchemasOrSpecsToRemove() {
     String tableName = "test_no_schemas_or_specs_to_remove";
     TestTables.TestTableOperations ops =

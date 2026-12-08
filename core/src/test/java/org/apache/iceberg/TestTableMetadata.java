@@ -2070,6 +2070,87 @@ public class TestTableMetadata {
   }
 
   @Test
+  public void testRemoveSchemasKeepsTheHighestSchemaId() {
+    Schema first = new Schema(Types.NestedField.required(1, "x", Types.LongType.get()));
+    TableMetadata meta =
+        TableMetadata.newTableMetadata(
+            first, PartitionSpec.unpartitioned(), TEST_LOCATION, ImmutableMap.of());
+    meta =
+        TableMetadata.buildFrom(meta)
+            .setCurrentSchema(
+                new Schema(
+                    Types.NestedField.required(1, "x", Types.LongType.get()),
+                    Types.NestedField.optional(2, "y", Types.LongType.get())),
+                2)
+            .build();
+    meta =
+        TableMetadata.buildFrom(meta)
+            .setCurrentSchema(
+                new Schema(
+                    Types.NestedField.required(1, "x", Types.LongType.get()),
+                    Types.NestedField.optional(2, "y", Types.LongType.get()),
+                    Types.NestedField.optional(3, "z", Types.LongType.get())),
+                3)
+            .build();
+    meta = TableMetadata.buildFrom(meta).setCurrentSchema(0).build();
+    assertThat(meta.schemasById().keySet()).containsExactlyInAnyOrder(0, 1, 2);
+
+    TableMetadata removed =
+        TableMetadata.buildFrom(meta).removeSchemas(Sets.newHashSet(1, 2)).build();
+
+    assertThat(removed.schemasById().keySet())
+        .as("Schema 2 has the highest id and must stay")
+        .containsExactlyInAnyOrder(0, 2);
+    assertThat(removed.changes())
+        .filteredOn(MetadataUpdate.RemoveSchemas.class::isInstance)
+        .singleElement()
+        .isInstanceOfSatisfying(
+            MetadataUpdate.RemoveSchemas.class,
+            update -> assertThat(update.schemaIds()).containsExactly(1));
+
+    TableMetadata updated =
+        TableMetadata.buildFrom(removed)
+            .setCurrentSchema(
+                new Schema(Types.NestedField.required(1, "renamed", Types.LongType.get())), 3)
+            .build();
+    assertThat(updated.currentSchemaId())
+        .as("A new schema must not take the id of a schema the table had")
+        .isEqualTo(3);
+  }
+
+  @Test
+  public void testRemoveSpecsKeepsTheHighestSpecId() {
+    Schema schema =
+        new Schema(
+            Types.NestedField.required(1, "x", Types.LongType.get()),
+            Types.NestedField.required(2, "y", Types.LongType.get()));
+    TableMetadata meta =
+        TableMetadata.newTableMetadata(
+            schema, PartitionSpec.unpartitioned(), TEST_LOCATION, ImmutableMap.of());
+    meta =
+        TableMetadata.buildFrom(meta)
+            .setDefaultPartitionSpec(PartitionSpec.builderFor(schema).identity("x").build())
+            .build();
+    meta = TableMetadata.buildFrom(meta).setDefaultPartitionSpec(0).build();
+    assertThat(meta.specsById().keySet()).containsExactlyInAnyOrder(0, 1);
+
+    TableMetadata removed = TableMetadata.buildFrom(meta).removeSpecs(Sets.newHashSet(1)).build();
+
+    assertThat(removed.specsById().keySet())
+        .as("Spec 1 has the highest id and must stay")
+        .containsExactlyInAnyOrder(0, 1);
+    assertThat(removed.changes()).noneMatch(u -> u instanceof MetadataUpdate.RemovePartitionSpecs);
+
+    TableMetadata updated =
+        TableMetadata.buildFrom(removed)
+            .setDefaultPartitionSpec(PartitionSpec.builderFor(schema).identity("y").build())
+            .build();
+    assertThat(updated.defaultSpecId())
+        .as("A new spec must not take the id of a spec the table had")
+        .isEqualTo(2);
+  }
+
+  @Test
   public void testAddSnapshotWithStaleSequenceNumberIsRetryable() {
     TableMetadata base =
         TableMetadata.newTableMetadata(

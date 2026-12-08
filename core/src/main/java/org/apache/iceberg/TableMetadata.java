@@ -1165,10 +1165,19 @@ public class TableMetadata implements Serializable {
       return this;
     }
 
+    /**
+     * Removes the given partition specs, but the one with the highest id.
+     *
+     * <p>A new spec takes the highest spec id the table has plus one, and table metadata records no
+     * last assigned spec id. Keeping the highest spec keeps a removed spec's id from being assigned
+     * to another spec, whose files would then be read with the partition type of the spec the id
+     * named before.
+     */
     Builder removeSpecs(Iterable<Integer> specIds) {
       Set<Integer> specIdsToRemove = Sets.newHashSet(specIds);
       Preconditions.checkArgument(
           !specIdsToRemove.contains(defaultSpecId), "Cannot remove the default partition spec");
+      specs.stream().mapToInt(PartitionSpec::specId).max().ifPresent(specIdsToRemove::remove);
 
       if (!specIdsToRemove.isEmpty()) {
         this.specs =
@@ -1181,10 +1190,19 @@ public class TableMetadata implements Serializable {
       return this;
     }
 
+    /**
+     * Removes the given schemas, but the one with the highest id.
+     *
+     * <p>A new schema takes the highest schema id the table has plus one, and table metadata
+     * records no last assigned schema id. Keeping the highest schema keeps a removed schema's id
+     * from being assigned to another schema, which a requirement on the current schema id would
+     * then take for the removed one.
+     */
     Builder removeSchemas(Iterable<Integer> schemaIds) {
       Set<Integer> schemaIdsToRemove = Sets.newHashSet(schemaIds);
       Preconditions.checkArgument(
           !schemaIdsToRemove.contains(currentSchemaId), "Cannot remove the current schema");
+      schemas.stream().mapToInt(Schema::schemaId).max().ifPresent(schemaIdsToRemove::remove);
 
       if (!schemaIdsToRemove.isEmpty()) {
         this.schemas =
