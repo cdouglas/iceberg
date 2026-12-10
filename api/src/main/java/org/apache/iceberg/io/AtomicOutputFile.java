@@ -27,16 +27,31 @@ public interface AtomicOutputFile extends OutputFile {
   // TODO do this cleanly later; options pattern for prepare, actually align the types
   // TODO so FileIO compatibility is explicit
   // stream(...), checksum(...), length(...), append()
+  /** How a write is conditioned ({@link SupportsAtomicOperations#newOutputFile(InputFile)}). */
   enum Strategy {
+    /**
+     * Replace the version the file this output file replaces has seen; from one that has seen none,
+     * create the object only if none exists.
+     */
     CAS,
+    /** Extend the version the file this output file replaces has seen, at its end. */
     APPEND,
+    /**
+     * Create the object only if none exists, whatever version the file this output file replaces
+     * has seen, for an object that nothing will append to: a store may keep it in a form that takes
+     * no {@link #APPEND}, and an APPEND to it fails as the store fails it (Azure: a Block Blob,
+     * which one Put Blob creates, where a CAS creates an Append Blob by staging it and renaming it
+     * onto the target). An object that exists fails the write as a {@link
+     * SupportsAtomicOperations.CASException}, as a CAS from a file that has seen no version does.
+     */
+    CREATE,
   }
 
   /**
    * Generate a token to replace the InputFile with the specified content.
    *
    * @param source Invoked to obtain an InputStream for the future output.
-   * @param howto append/CAS
+   * @param howto CAS, APPEND or CREATE
    */
   CAS prepare(Supplier<InputStream> source, Strategy howto) throws IOException;
 

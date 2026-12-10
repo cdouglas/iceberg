@@ -50,7 +50,8 @@ public interface SupportsAtomicOperations extends FileIO {
    * for a new file: a CAS from it creates the object only if none exists, and sends no lookup to
    * learn that. To replace an object it has not read, a caller looks it up first. An APPEND extends
    * an existing object, so an APPEND from a snapshot that has seen no version looks the object up
-   * when it writes.
+   * when it writes. A {@link AtomicOutputFile.Strategy#CREATE} creates the object only if none
+   * exists, whatever version the snapshot has seen, and sends no lookup either.
    *
    * <p>A version is what the store names one by: GCS's generation and ADLS's ETag are new on every
    * write, but on an S3 general-purpose bucket the ETag of an object written in one part (as a CAS
@@ -151,8 +152,8 @@ public interface SupportsAtomicOperations extends FileIO {
    * (HTTP 429 rate limit; a transient 5xx server error, such as S3's 503 SlowDown or 500
    * InternalError and Azure's 503 ServerBusy or 500 OperationTimedOut; GCS per-object update rate).
    * The caller may retry the same write after a backoff: its precondition still guards it. Thrown
-   * for a CAS and an {@link AtomicOutputFile.Strategy#APPEND} alike (a throttled APPEND is this,
-   * not an {@link AppendException}), and for a lookup the write sends before it.
+   * for every {@link AtomicOutputFile.Strategy} alike (a throttled APPEND is this, not an {@link
+   * AppendException}), and for a lookup the write sends before it.
    *
    * <p>The write may have landed nonetheless. A 5xx can follow a write the service applied, and an
    * SDK that retries internally reports only its last attempt, which a write that landed on an
@@ -176,9 +177,9 @@ public interface SupportsAtomicOperations extends FileIO {
    * same request gets again: HTTP 400 (a malformed request, a checksum the body does not match),
    * 401 or 403 (credentials or permissions), 405, 411, 413 (a body larger than the store takes), or
    * 501 (a feature the store does not implement). Nothing was written, and sending the write again
-   * cannot help until whatever the error names is fixed. Thrown for a CAS and an {@link
-   * AtomicOutputFile.Strategy#APPEND} alike. Not a {@link CASException}: no condition failed, and
-   * no wait helps.
+   * cannot help until whatever the error names is fixed. Thrown for every {@link
+   * AtomicOutputFile.Strategy} alike. Not a {@link CASException}: no condition failed, and no wait
+   * helps.
    *
    * <p>Only an error that proves nothing landed is this. Not 404, which the provider maps where it
    * says something of the write (an APPEND to an object that does not exist is an {@link

@@ -896,6 +896,268 @@ public abstract class SupportsAtomicOperationsContractTest {
     return bytes;
   }
 
+  // ─── CREATE ─────────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * A CREATE makes an absent object, under directories that do not exist yet: the file it returns
+   * and a fresh one read exactly the bytes sent, of their length; a listing of its prefix finds it,
+   * and a delete removes it.
+   */
+  @Test
+  void createMakesAnAbsentObject() throws IOException {
+    SupportsAtomicOperations io = newFileIO();
+    String dir = randomLocation("create-new");
+    String loc = dir + "/nested/object";
+    try {
+      byte[] payload = randomBytes(11, 3 * 1024 + 7);
+      InputFile created = createOnce(io, io.newInputFile(loc), payload);
+      assertThat(created.getLength()).isEqualTo(payload.length);
+      assertThat(read(created)).isEqualTo(payload);
+      InputFile fresh = io.newInputFile(loc);
+      assertThat(fresh.exists()).isTrue();
+      assertThat(fresh.getLength()).isEqualTo(payload.length);
+      assertThat(read(io.newInputFile(loc))).isEqualTo(payload);
+
+      if (io instanceof SupportsPrefixOperations) {
+        List<FileInfo> listed = new ArrayList<>();
+        ((SupportsPrefixOperations) io).listPrefix(dir).forEach(listed::add);
+        assertThat(listed).extracting(FileInfo::location).containsExactly(loc);
+        assertThat(listed).extracting(FileInfo::size).containsExactly((long) payload.length);
+      }
+
+      io.deleteFile(loc);
+      assertThat(io.newInputFile(loc).exists()).isFalse();
+    } finally {
+      cleanup(io, loc);
+    }
+  }
+
+  /**
+   * A CREATE writes exactly the bytes sent, in one write however large: here more than one Azure
+   * {@code AppendBlock} takes, and a single byte.
+   */
+  @Test
+  void createWritesExactlyTheBytesSent() throws IOException {
+    SupportsAtomicOperations io = newFileIO();
+    String large = randomLocation("create-large");
+    String small = randomLocation("create-small");
+    try {
+      byte[] many = randomBytes(12, 5 * 1024 * 1024 + 3);
+      createOnce(io, io.newInputFile(large), many);
+      assertThat(read(io.newInputFile(large))).isEqualTo(many);
+
+      byte[] one = {42};
+      createOnce(io, io.newInputFile(small), one);
+      assertThat(read(io.newInputFile(small))).isEqualTo(one);
+    } finally {
+      cleanup(io, large);
+      cleanup(io, small);
+    }
+  }
+
+  /**
+   * A CREATE fails as a {@link SupportsAtomicOperations.CASException} where an object exists,
+   * whatever version the file it is made from has seen (none, the existing one), and whatever wrote
+   * the object (a CAS, an earlier CREATE): the object is left as it was.
+   */
+  @Test
+  void createFailsWhereTheObjectExists() throws IOException {
+    SupportsAtomicOperations io = newFileIO();
+    String byCas = randomLocation("create-over-cas");
+    String byCreate = randomLocation("create-over-create");
+    try {
+      byte[] first = bytes("first");
+      createAtomically(io, byCas, first);
+      createOnce(io, io.newInputFile(byCreate), first);
+      byte[] second = bytes("second");
+      for (String loc : List.of(byCas, byCreate)) {
+        assertThatThrownBy(() -> createOnce(io, io.newInputFile(loc), second))
+            .as("a CREATE from a file that has seen no version, at %s", loc)
+            .isInstanceOf(SupportsAtomicOperations.CASException.class);
+        InputFile looked = io.newInputFile(loc);
+        assertThat(looked.getLength()).isEqualTo(first.length);
+        assertThatThrownBy(() -> createOnce(io, looked, second))
+            .as("a CREATE from a file that looked the object up, at %s", loc)
+            .isInstanceOf(SupportsAtomicOperations.CASException.class);
+        assertThat(read(io.newInputFile(loc))).as("the object at %s", loc).isEqualTo(first);
+      }
+    } finally {
+      cleanup(io, byCas);
+      cleanup(io, byCreate);
+    }
+  }
+
+  /** Writers creating one name in turn, from files that have seen no version: the first lands. */
+  @Test
+  void createRaceLeavesOneWinner() throws IOException {
+    SupportsAtomicOperations io = newFileIO();
+    String loc = randomLocation("create-race-serial");
+    try {
+      runRace(io, loc, /* writers */ 4, AtomicOutputFile.Strategy.CREATE, /* preExisting */ null);
+    } finally {
+      cleanup(io, loc);
+    }
+  }
+
+  /**
+   * Writers creating one absent name at once, by CREATE and by a CAS from a file that has seen no
+   * version: exactly one lands, each other fails as a {@link
+   * SupportsAtomicOperations.CASException}, and the object is the winner's payload. Repeated a few
+   * rounds.
+   */
+  @Test
+  void createRaceConcurrent() throws Exception {
+    SupportsAtomicOperations io = newFileIO();
+    for (int round = 0; round < 3; round += 1) {
+      String loc = randomLocation("create-race-" + round);
+      try {
+        AtomicOutputFile.Strategy[] creates = new AtomicOutputFile.Strategy[8];
+        Arrays.fill(creates, AtomicOutputFile.Strategy.CREATE);
+        runConcurrentCreate(io, loc, creates);
+        runConcurrentCreate(
+            io,
+            loc + "-mixed",
+            AtomicOutputFile.Strategy.CREATE,
+            AtomicOutputFile.Strategy.CAS,
+            AtomicOutputFile.Strategy.CREATE,
+            AtomicOutputFile.Strategy.CAS);
+      } finally {
+        cleanup(io, loc);
+        cleanup(io, loc + "-mixed");
+      }
+    }
+  }
+
+  /**
+   * The file a CREATE returns has seen the version it wrote: it reads that version after a replace
+   * (its bytes, or fails as stale), and a CAS from it replaces only that version.
+   */
+  @Test
+  void theFileACreateReturnsHasSeenTheVersionItWrote() throws IOException {
+    SupportsAtomicOperations io = newFileIO();
+    String loc = randomLocation("create-seen");
+    String other = randomLocation("create-seen-cas");
+    try {
+      byte[] first = randomBytes(13, 4 * 1024);
+      InputFile created = createOnce(io, io.newInputFile(loc), first);
+      byte[] second = randomBytes(14, 8 * 1024);
+      replaceAtomically(io, loc, second);
+      assertReadsOnly(created, first, "a read of the created version after a replace");
+      AtomicOutputFile stale = io.newOutputFile(created);
+      CAS tok = stale.prepare(supplier(first), AtomicOutputFile.Strategy.CAS);
+      assertThatThrownBy(() -> stale.writeAtomic(tok, supplier(first)))
+          .isInstanceOf(SupportsAtomicOperations.CASException.class);
+      assertThat(read(io.newInputFile(loc))).isEqualTo(second);
+
+      InputFile made = createOnce(io, io.newInputFile(other), first);
+      AtomicOutputFile out = io.newOutputFile(made);
+      InputFile replaced =
+          out.writeAtomic(
+              out.prepare(supplier(second), AtomicOutputFile.Strategy.CAS), supplier(second));
+      assertThat(read(replaced)).isEqualTo(second);
+      assertThat(read(io.newInputFile(other))).isEqualTo(second);
+    } finally {
+      cleanup(io, loc);
+      cleanup(io, other);
+    }
+  }
+
+  /**
+   * An APPEND to an object a CREATE wrote lands, or fails leaving the object as it was (a store may
+   * keep it in a form that takes no append: Azure's Block Blob); once a CAS has replaced it, an
+   * APPEND lands. Skipped on providers without APPEND.
+   */
+  @Test
+  void anAppendToACreatedObjectLandsOrLeavesIt() throws IOException {
+    Assumptions.assumeTrue(supportsAppend(), "APPEND not supported by this FileIO");
+    SupportsAtomicOperations io = newFileIO();
+    String loc = randomLocation("create-append");
+    try {
+      byte[] head = bytes("head");
+      byte[] tail = bytes("tail");
+      InputFile created = createOnce(io, io.newInputFile(loc), head);
+      try {
+        InputFile appended = appendAtomically(io, created, tail);
+        assertThat(read(appended)).isEqualTo(concat(head, tail));
+      } catch (RuntimeException e) {
+        assertThat(read(io.newInputFile(loc))).isEqualTo(head);
+      }
+
+      InputFile replaced = replaceAtomically(io, loc, head);
+      InputFile after = appendAtomically(io, replaced, tail);
+      assertThat(read(after)).isEqualTo(concat(head, tail));
+      assertThat(read(io.newInputFile(loc))).isEqualTo(concat(head, tail));
+    } finally {
+      cleanup(io, loc);
+    }
+  }
+
+  /**
+   * Writers creating {@code location}, which does not exist, at once, writer {@code i} with {@code
+   * strategies[i]} from a file that has seen no version (a CAS from one asserts absence too).
+   * Exactly one lands, the others fail as {@link SupportsAtomicOperations.CASException}, and the
+   * object is the winner's payload.
+   */
+  private void runConcurrentCreate(
+      SupportsAtomicOperations io, String location, AtomicOutputFile.Strategy... strategies)
+      throws Exception {
+    int writers = strategies.length;
+    List<byte[]> payloads = new ArrayList<>(writers);
+    for (int i = 0; i < writers; i++) {
+      payloads.add(randomBytes(1000 + i, 1024));
+    }
+    CyclicBarrier startGate = new CyclicBarrier(writers);
+    ExecutorService pool = Executors.newFixedThreadPool(writers);
+    try {
+      List<Future<Integer>> futures = new ArrayList<>(writers);
+      for (int i = 0; i < writers; i++) {
+        final int idx = i;
+        futures.add(
+            pool.submit(
+                () -> {
+                  // each writer its own FileIO, as in runConcurrentRace
+                  SupportsAtomicOperations threadIo = newFileIO();
+                  AtomicOutputFile out = threadIo.newOutputFile(threadIo.newInputFile(location));
+                  byte[] payload = payloads.get(idx);
+                  CAS tok = out.prepare(supplier(payload), strategies[idx]);
+                  startGate.await(30, TimeUnit.SECONDS);
+                  try {
+                    out.writeAtomic(tok, supplier(payload));
+                    return idx;
+                  } catch (SupportsAtomicOperations.AtomicOperationException e) {
+                    assertThat(e).isInstanceOf(SupportsAtomicOperations.CASException.class);
+                    return -1;
+                  }
+                }));
+      }
+      int winner = -1;
+      int losses = 0;
+      for (Future<Integer> f : futures) {
+        int result = f.get(60, TimeUnit.SECONDS);
+        if (result >= 0) {
+          assertThat(winner).as("only one writer may succeed").isEqualTo(-1);
+          winner = result;
+        } else {
+          losses++;
+        }
+      }
+      assertThat(winner).isNotEqualTo(-1);
+      assertThat(losses).isEqualTo(writers - 1);
+      assertThat(read(io.newInputFile(location))).isEqualTo(payloads.get(winner));
+    } finally {
+      pool.shutdownNow();
+      pool.awaitTermination(5, TimeUnit.SECONDS);
+    }
+  }
+
+  /** Creates {@code file}'s object by a CREATE from it, writing {@code payload}. */
+  protected static InputFile createOnce(SupportsAtomicOperations io, InputFile file, byte[] payload)
+      throws IOException {
+    AtomicOutputFile out = io.newOutputFile(file);
+    CAS tok = out.prepare(supplier(payload), AtomicOutputFile.Strategy.CREATE);
+    return out.writeAtomic(tok, supplier(payload));
+  }
+
   // ─── Race helper ────────────────────────────────────────────────────────────────────────────
 
   /**
