@@ -88,6 +88,33 @@ public class AzureProperties implements Serializable {
   /** Controls whether vended credentials should be refreshed or not. Defaults to true. */
   public static final String ADLS_REFRESH_CREDENTIALS_ENABLED = "adls.refresh-credentials-enabled";
 
+  /**
+   * The blob type {@code ADLSFileIO} keeps an object it writes atomically (a CAS or an APPEND) as:
+   *
+   * <ul>
+   *   <li>{@value #ADLS_ATOMIC_APPEND_BLOB}: an Append Blob. An APPEND is one Append Block; a CAS
+   *       stages the content in a temp Append Blob and renames it onto the object, which is atomic
+   *       only on an account with a hierarchical namespace.
+   *   <li>{@value #ADLS_ATOMIC_BLOCK_BLOB}: a Block Blob. A CAS is one Put Blob, conditioned on the
+   *       version the write replaces (or on the object's absence), on any account; nothing appends
+   *       ({@code supportsAppend} is false), so a caller replaces the object whole for every
+   *       change.
+   *   <li>{@value #ADLS_ATOMIC_AUTO} (the default): block-blob on an account without a hierarchical
+   *       namespace, where no rename is atomic, else append-blob; asked of the account once (Get
+   *       Account Information).
+   * </ul>
+   *
+   * A CREATE is one Put Blob of a Block Blob in every mode. Neither blob type can replace the other
+   * (Azure refuses a Put Blob onto an Append Blob, and an Append Block onto a Block Blob, with 409
+   * {@code InvalidBlobType}), so an object written in one mode is not written atomically in the
+   * other but by a rename.
+   */
+  public static final String ADLS_ATOMIC_BLOB_TYPE = "adls.atomic.blob-type";
+
+  public static final String ADLS_ATOMIC_APPEND_BLOB = "append-blob";
+  public static final String ADLS_ATOMIC_BLOCK_BLOB = "block-blob";
+  public static final String ADLS_ATOMIC_AUTO = "auto";
+
   private Map<String, String> adlsSasTokens = Collections.emptyMap();
   private Map<String, String> adlsConnectionStrings = Collections.emptyMap();
   private Map.Entry<String, String> namedKeyCreds;
@@ -99,6 +126,7 @@ public class AzureProperties implements Serializable {
   private Map<String, String> allProperties = Collections.emptyMap();
   private String keyWrapAlgorithm;
   private String keyVaultUrl;
+  private String atomicBlobType = ADLS_ATOMIC_AUTO;
 
   public AzureProperties() {}
 
@@ -139,6 +167,26 @@ public class AzureProperties implements Serializable {
     this.keyWrapAlgorithm =
         properties.getOrDefault(
             AzureProperties.AZURE_KEYVAULT_KEY_WRAP_ALGORITHM, DEFAULT_KEY_WRAP_ALGORITHM);
+
+    this.atomicBlobType = properties.getOrDefault(ADLS_ATOMIC_BLOB_TYPE, ADLS_ATOMIC_AUTO);
+    Preconditions.checkArgument(
+        ADLS_ATOMIC_APPEND_BLOB.equals(atomicBlobType)
+            || ADLS_ATOMIC_BLOCK_BLOB.equals(atomicBlobType)
+            || ADLS_ATOMIC_AUTO.equals(atomicBlobType),
+        "Invalid %s: %s (expected %s, %s or %s)",
+        ADLS_ATOMIC_BLOB_TYPE,
+        atomicBlobType,
+        ADLS_ATOMIC_APPEND_BLOB,
+        ADLS_ATOMIC_BLOCK_BLOB,
+        ADLS_ATOMIC_AUTO);
+  }
+
+  /**
+   * The blob type atomic writes keep an object as: {@link #ADLS_ATOMIC_APPEND_BLOB}, {@link
+   * #ADLS_ATOMIC_BLOCK_BLOB} or {@link #ADLS_ATOMIC_AUTO} ({@link #ADLS_ATOMIC_BLOB_TYPE}).
+   */
+  public String atomicBlobType() {
+    return atomicBlobType;
   }
 
   public Optional<Integer> adlsReadBlockSize() {
