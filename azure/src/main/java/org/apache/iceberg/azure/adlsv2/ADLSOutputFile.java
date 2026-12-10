@@ -183,9 +183,11 @@ class ADLSOutputFile extends BaseADLSFile implements AtomicOutputFile {
     ADLSChecksum token = (ADLSChecksum) checksum;
     switch (token.getStrategy()) {
       case CAS:
-        return replaceDestObj(token, source);
+        return replaceDestObj(token, source, false);
       case APPEND:
         return appendDestObj(token, source);
+      case CREATE:
+        return replaceDestObj(token, source, true);
       default:
         throw new UnsupportedOperationException("Unrecognized strategy: " + token.getStrategy());
     }
@@ -254,10 +256,11 @@ class ADLSOutputFile extends BaseADLSFile implements AtomicOutputFile {
 
   /**
    * Stage the content in a temp Append Blob next to the target, then rename it onto the target with
-   * the snapshot's ETag as the destination condition.
+   * the snapshot's ETag as the destination condition; a {@code create} (a CREATE) with {@code
+   * If-None-Match: *}, whatever the snapshot has seen.
    */
-  private ADLSInputFile replaceDestObj(ADLSChecksum checksum, Supplier<InputStream> source)
-      throws IOException {
+  private ADLSInputFile replaceDestObj(
+      ADLSChecksum checksum, Supplier<InputStream> source, boolean create) throws IOException {
     Preconditions.checkState(
         clients != null, "Atomic writes need a client factory: %s", location());
     DataLakeFileClient temp = clients.apply(tempLocation());
@@ -267,7 +270,9 @@ class ADLSOutputFile extends BaseADLSFile implements AtomicOutputFile {
     try {
       String etag = stage(tempBlob, checksum, source);
       DataLakeRequestConditions destination = null;
-      if (conditions != null) {
+      if (create) {
+        destination = new DataLakeRequestConditions().setIfNoneMatch("*");
+      } else if (conditions != null) {
         destination =
             new DataLakeRequestConditions()
                 .setIfMatch(conditions.getIfMatch())
