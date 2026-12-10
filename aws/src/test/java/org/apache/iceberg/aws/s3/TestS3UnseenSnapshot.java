@@ -105,6 +105,30 @@ class TestS3UnseenSnapshot {
     assertThat(puts.getValue().writeOffsetBytes()).isEqualTo(10L);
   }
 
+  /** A CREATE asserts the object's absence: one PutObject with {@code If-None-Match: *}. */
+  @Test
+  void aCreateAssertsAbsenceWithoutAHead() throws IOException {
+    InputFile created = write(io.newInputFile(LOCATION), AtomicOutputFile.Strategy.CREATE);
+
+    verify(s3, never()).headObject(any(HeadObjectRequest.class));
+    assertThat(puts.getValue().ifNoneMatch()).isEqualTo("*");
+    assertThat(puts.getValue().ifMatch()).isNull();
+    assertThat(puts.getValue().writeOffsetBytes()).isNull();
+    assertThat(((S3InputFile) created).etag()).isEqualTo("\"written\"");
+  }
+
+  /** A CREATE from a snapshot that looked still asserts absence, not the version it saw. */
+  @Test
+  void aCreateFromASnapshotThatLookedAssertsAbsence() throws IOException {
+    InputFile looked = io.newInputFile(LOCATION);
+    assertThat(looked.getLength()).isEqualTo(10L);
+
+    write(looked, AtomicOutputFile.Strategy.CREATE);
+
+    assertThat(puts.getValue().ifNoneMatch()).isEqualTo("*");
+    assertThat(puts.getValue().ifMatch()).isNull();
+  }
+
   private InputFile write(InputFile snapshot, AtomicOutputFile.Strategy strategy)
       throws IOException {
     AtomicOutputFile out = io.newOutputFile(snapshot);
