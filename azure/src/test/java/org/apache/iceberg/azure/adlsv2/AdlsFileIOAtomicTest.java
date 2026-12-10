@@ -23,6 +23,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.azure.storage.blob.models.BlobErrorCode;
 import com.azure.storage.blob.models.BlobStorageException;
+import com.azure.storage.blob.models.BlobType;
 import com.azure.storage.file.datalake.models.DataLakeStorageException;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -330,6 +331,131 @@ public class AdlsFileIOAtomicTest extends SupportsAtomicOperationsContractTest {
       assertThat(read(appended)).isEqualTo(concat(ckpt, rec));
     } finally {
       io.deleteFile(location);
+    }
+  }
+
+  /**
+   * A CREATE is a Block Blob, which takes no AppendBlock: an APPEND to it fails with the service's
+   * 409 InvalidBlobType, not an {@link SupportsAtomicOperations.AppendException} a caller would
+   * retry, and leaves it as it was.
+   */
+  @Test
+  void aCreateWritesABlockBlob() throws IOException {
+    String location = randomLocation("create-block-blob");
+    ADLSFileIO io = (ADLSFileIO) newFileIO();
+    try {
+      byte[] page = "page".getBytes(StandardCharsets.UTF_8);
+      AtomicOutputFile out = io.newOutputFile(io.newInputFile(location));
+      InputFile created =
+          out.writeAtomic(
+              out.prepare(() -> new ByteArrayInputStream(page), AtomicOutputFile.Strategy.CREATE),
+              () -> new ByteArrayInputStream(page));
+      assertThat(
+              ADLSOutputFile.blockBlob(((ADLSInputFile) created).fileClient())
+                  .getProperties()
+                  .getBlobType())
+          .isEqualTo(BlobType.BLOCK_BLOB);
+
+      byte[] rec = "rec".getBytes(StandardCharsets.UTF_8);
+      AtomicOutputFile append = io.newOutputFile(created);
+      CAS token =
+          append.prepare(() -> new ByteArrayInputStream(rec), AtomicOutputFile.Strategy.APPEND);
+      assertThatThrownBy(() -> append.writeAtomic(token, () -> new ByteArrayInputStream(rec)))
+          .isInstanceOf(BlobStorageException.class)
+          .satisfies(
+              e ->
+                  assertThat(((BlobStorageException) e).getErrorCode())
+                      .isEqualTo(BlobErrorCode.INVALID_BLOB_TYPE));
+      assertThat(read(io.newInputFile(location))).isEqualTo(page);
+    } finally {
+      io.deleteFile(location);
+    }
+  }
+
+  /**
+   * Writers creating one name at once land exactly one, and the object is that writer's: 16
+   * writers, each its own FileIO, a few rounds. Readers polling the name as it is created find no
+   * object or the whole of it, never a part: the payload is larger than one AppendBlock or one
+   * block of a Data Lake read.
+   */
+  @Test
+  void aCreateRaceLandsOneWholeObject() throws Exception {
+    int writers = 16;
+    int readers = 4;
+    ExecutorService pool = Executors.newFixedThreadPool(writers + readers);
+    try {
+      for (int round = 0; round < 3; round++) {
+        String location = randomLocation("create-race-whole-" + round);
+        List<byte[]> payloads = Lists.newArrayList();
+        for (int w = 0; w < writers; w++) {
+          byte[] payload = new byte[(5 << 20) + w];
+          new Random(round * 100L + w).nextBytes(payload);
+          payloads.add(payload);
+        }
+        CyclicBarrier start = new CyclicBarrier(writers + readers);
+        java.util.concurrent.atomic.AtomicBoolean done =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+        List<Future<Integer>> results = Lists.newArrayList();
+        for (int w = 0; w < writers; w++) {
+          int writer = w;
+          results.add(
+              pool.submit(
+                  () -> {
+                    SupportsAtomicOperations own = newFileIO();
+                    AtomicOutputFile out = own.newOutputFile(own.newInputFile(location));
+                    byte[] payload = payloads.get(writer);
+                    CAS token =
+                        out.prepare(
+                            () -> new ByteArrayInputStream(payload),
+                            AtomicOutputFile.Strategy.CREATE);
+                    start.await();
+                    try {
+                      out.writeAtomic(token, () -> new ByteArrayInputStream(payload));
+                      return writer;
+                    } catch (SupportsAtomicOperations.CASException e) {
+                      return -1;
+                    }
+                  }));
+        }
+        List<Future<List<Integer>>> seen = Lists.newArrayList();
+        for (int r = 0; r < readers; r++) {
+          seen.add(
+              pool.submit(
+                  () -> {
+                    SupportsAtomicOperations own = newFileIO();
+                    List<Integer> lengths = Lists.newArrayList();
+                    start.await();
+                    while (!done.get()) {
+                      try {
+                        byte[] bytes = read(own.newInputFile(location));
+                        assertThat(payloads).as("a read during the race").contains(bytes);
+                        lengths.add(bytes.length);
+                      } catch (org.apache.iceberg.exceptions.NotFoundException
+                          | DataLakeStorageException e) {
+                        lengths.add(-1);
+                      }
+                    }
+                    return lengths;
+                  }));
+        }
+        int winner = -1;
+        for (Future<Integer> result : results) {
+          int landed = result.get();
+          if (landed >= 0) {
+            assertThat(winner).as("writers that landed in round %s", round).isEqualTo(-1);
+            winner = landed;
+          }
+        }
+        done.set(true);
+        for (Future<List<Integer>> reads : seen) {
+          reads.get();
+        }
+        assertThat(winner).as("a writer landed in round %s", round).isNotEqualTo(-1);
+        assertThat(read(newFileIO().newInputFile(location))).isEqualTo(payloads.get(winner));
+        newFileIO().deleteFile(location);
+      }
+    } finally {
+      pool.shutdownNow();
     }
   }
 
