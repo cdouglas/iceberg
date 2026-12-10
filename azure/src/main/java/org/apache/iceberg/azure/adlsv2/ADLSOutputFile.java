@@ -21,13 +21,16 @@ package org.apache.iceberg.azure.adlsv2;
 import com.azure.core.exception.HttpResponseException;
 import com.azure.core.http.HttpHeaderName;
 import com.azure.core.http.rest.Response;
+import com.azure.core.util.BinaryData;
 import com.azure.core.util.Context;
 import com.azure.storage.blob.models.AppendBlobRequestConditions;
 import com.azure.storage.blob.models.BlobErrorCode;
 import com.azure.storage.blob.models.BlobRequestConditions;
 import com.azure.storage.blob.models.BlobStorageException;
 import com.azure.storage.blob.options.AppendBlobCreateOptions;
+import com.azure.storage.blob.options.BlockBlobSimpleUploadOptions;
 import com.azure.storage.blob.specialized.AppendBlobClient;
+import com.azure.storage.blob.specialized.BlockBlobClient;
 import com.azure.storage.blob.specialized.SpecializedBlobClientBuilder;
 import com.azure.storage.file.datalake.DataLakeFileClient;
 import com.azure.storage.file.datalake.models.DataLakeRequestConditions;
@@ -61,7 +64,7 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Output file for ADLS Gen2 (hierarchical namespace). Atomic writes keep the file as an Append
- * Blob:
+ * Blob, but for a CREATE, which nothing appends to:
  *
  * <ul>
  *   <li><b>APPEND</b> is one {@code AppendBlock} conditioned on the snapshot's length ({@code
@@ -72,6 +75,14 @@ import org.slf4j.LoggerFactory;
  *       onto the target with the snapshot's ETag (or {@code If-None-Match: *}) as destination
  *       condition. Rename is atomic on a hierarchical-namespace account: readers see the old file
  *       or the new one, and a writer that fails before the rename leaves the target untouched.
+ *   <li><b>CREATE</b> is one Put Blob of a Block Blob, conditioned on the file's absence ({@code
+ *       If-None-Match: *}) and carrying the content's MD5. The service creates the blob whole or
+ *       not at all, so readers see no file or the whole one, and of N writers creating one name
+ *       exactly one commits; the others fail on 409 {@code BlobAlreadyExists} (or 412). Like a Data
+ *       Lake create, it makes the file's parent directories. One request, billed as a write, where
+ *       a CAS's rename is billed as an iterative write (about a hundred writes). A Block Blob takes
+ *       no {@code AppendBlock}: an APPEND to it fails with 409 {@code InvalidBlobType}, as one to a
+ *       file written through the Data Lake API does, until a CAS replaces it.
  * </ul>
  *
  * <p>This replaced the Data Lake {@code uploadWithResponse} CAS and the leased append + flush.
@@ -183,11 +194,11 @@ class ADLSOutputFile extends BaseADLSFile implements AtomicOutputFile {
     ADLSChecksum token = (ADLSChecksum) checksum;
     switch (token.getStrategy()) {
       case CAS:
-        return replaceDestObj(token, source, false);
+        return replaceDestObj(token, source);
       case APPEND:
         return appendDestObj(token, source);
       case CREATE:
-        return replaceDestObj(token, source, true);
+        return createDestObj(token, source);
       default:
         throw new UnsupportedOperationException("Unrecognized strategy: " + token.getStrategy());
     }
@@ -255,12 +266,68 @@ class ADLSOutputFile extends BaseADLSFile implements AtomicOutputFile {
   }
 
   /**
-   * Stage the content in a temp Append Blob next to the target, then rename it onto the target with
-   * the snapshot's ETag as the destination condition; a {@code create} (a CREATE) with {@code
-   * If-None-Match: *}, whatever the snapshot has seen.
+   * One Put Blob of a Block Blob, conditioned on the file's absence whatever version the snapshot
+   * has seen, carrying the content's MD5 (the class comment).
    */
-  private ADLSInputFile replaceDestObj(
-      ADLSChecksum checksum, Supplier<InputStream> source, boolean create) throws IOException {
+  private ADLSInputFile createDestObj(ADLSChecksum checksum, Supplier<InputStream> source)
+      throws IOException {
+    byte[] content;
+    try (InputStream src = source.get()) {
+      content = ByteStreams.toByteArray(src);
+    }
+    MessageDigest digest = md5();
+    digest.update(content);
+    if (content.length != checksum.contentLength()
+        || !Arrays.equals(digest.digest(), checksum.contentChecksumBytes())) {
+      throw new IOException(
+          String.format(
+              Locale.ROOT,
+              "Source for %s changed since prepare(): %d bytes, prepared %d",
+              location(),
+              content.length,
+              checksum.contentLength()));
+    }
+    AtomicInteger attempts = new AtomicInteger();
+    try {
+      String etag =
+          blockBlob(fileClient())
+              .uploadWithResponse(
+                  // bytes, so that the SDK's retries send the body again
+                  new BlockBlobSimpleUploadOptions(BinaryData.fromBytes(content))
+                      // The service rejects the blob (400 Md5Mismatch) if the bytes it got are not
+                      // these.
+                      .setContentMd5(checksum.contentChecksumBytes())
+                      .setRequestConditions(new BlobRequestConditions().setIfNoneMatch("*")),
+                  null,
+                  ADLSAttempts.counting(attempts))
+              .getValue()
+              .getETag();
+      this.length = checksum.contentLength();
+      return snapshot(length, etag);
+    } catch (BlobStorageException e) {
+      if (412 == e.getStatusCode()
+          || (409 == e.getStatusCode()
+              && BlobErrorCode.BLOB_ALREADY_EXISTS.equals(e.getErrorCode()))) {
+        // the file exists: another writer's, or this write's own on an attempt before the SDK's
+        // last
+        throw new SupportsAtomicOperations.CASException("Location exists", e);
+      }
+      if (throttled(e.getStatusCode())) {
+        throw throttle(e, e.getStatusCode(), e.getErrorCode());
+      }
+      if (refused(e.getStatusCode()) && attempts.get() == 1) {
+        throw refuse(e, e.getStatusCode(), e.getErrorCode());
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Stage the content in a temp Append Blob next to the target, then rename it onto the target with
+   * the snapshot's ETag as the destination condition.
+   */
+  private ADLSInputFile replaceDestObj(ADLSChecksum checksum, Supplier<InputStream> source)
+      throws IOException {
     Preconditions.checkState(
         clients != null, "Atomic writes need a client factory: %s", location());
     DataLakeFileClient temp = clients.apply(tempLocation());
@@ -270,9 +337,7 @@ class ADLSOutputFile extends BaseADLSFile implements AtomicOutputFile {
     try {
       String etag = stage(tempBlob, checksum, source);
       DataLakeRequestConditions destination = null;
-      if (create) {
-        destination = new DataLakeRequestConditions().setIfNoneMatch("*");
-      } else if (conditions != null) {
+      if (conditions != null) {
         destination =
             new DataLakeRequestConditions()
                 .setIfMatch(conditions.getIfMatch())
@@ -439,7 +504,8 @@ class ADLSOutputFile extends BaseADLSFile implements AtomicOutputFile {
 
   /**
    * A conditional write, or a request of it, that Azure throttled. The write may have landed: a 5xx
-   * can follow a write the service applied (an AppendBlock, or the rename that ends a CAS).
+   * can follow a write the service applied (an AppendBlock, a Put Blob, or the rename that ends a
+   * CAS).
    */
   private static SupportsAtomicOperations.StorageThrottleException throttle(
       HttpResponseException e, int status, Object code) {
@@ -476,8 +542,22 @@ class ADLSOutputFile extends BaseADLSFile implements AtomicOutputFile {
   static AppendBlobClient appendBlob(DataLakeFileClient file) {
     return new SpecializedBlobClientBuilder()
         .pipeline(file.getHttpPipeline())
-        .endpoint(file.getFileUrl().replaceFirst("^(https?://[^/]*?)\\.dfs\\.", "$1.blob."))
+        .endpoint(blobEndpoint(file))
         .buildAppendBlobClient();
+  }
+
+  /**
+   * The Block Blob client for a Data Lake file, as {@link #appendBlob} builds the Append Blob's.
+   */
+  static BlockBlobClient blockBlob(DataLakeFileClient file) {
+    return new SpecializedBlobClientBuilder()
+        .pipeline(file.getHttpPipeline())
+        .endpoint(blobEndpoint(file))
+        .buildBlockBlobClient();
+  }
+
+  private static String blobEndpoint(DataLakeFileClient file) {
+    return file.getFileUrl().replaceFirst("^(https?://[^/]*?)\\.dfs\\.", "$1.blob.");
   }
 
   private static MessageDigest md5() {
