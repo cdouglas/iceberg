@@ -46,6 +46,7 @@ import java.util.Arrays;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.apache.iceberg.azure.AzureProperties;
@@ -63,8 +64,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Output file for ADLS Gen2 (hierarchical namespace). Atomic writes keep the file as an Append
- * Blob, but for a CREATE, which nothing appends to:
+ * Output file for ADLS Gen2. Atomic writes keep the file as one of two blob types ({@link
+ * AzureProperties#ADLS_ATOMIC_BLOB_TYPE}), but for a CREATE, which nothing appends to.
+ *
+ * <p>As an Append Blob (append-blob, on an account with a hierarchical namespace):
  *
  * <ul>
  *   <li><b>APPEND</b> is one {@code AppendBlock} conditioned on the snapshot's length ({@code
@@ -74,24 +77,43 @@ import org.slf4j.LoggerFactory;
  *   <li><b>CAS</b> writes the new content to a temp Append Blob next to the target, then renames it
  *       onto the target with the snapshot's ETag (or {@code If-None-Match: *}) as destination
  *       condition. Rename is atomic on a hierarchical-namespace account: readers see the old file
- *       or the new one, and a writer that fails before the rename leaves the target untouched.
- *   <li><b>CREATE</b> is one Put Blob of a Block Blob, conditioned on the file's absence ({@code
- *       If-None-Match: *}) and carrying the content's MD5. The service creates the blob whole or
- *       not at all, so readers see no file or the whole one, and of N writers creating one name
- *       exactly one commits; the others fail on 409 {@code BlobAlreadyExists} (or 412). Like a Data
- *       Lake create, it makes the file's parent directories. One request, billed as a write, where
- *       a CAS's rename is billed as an iterative write (about a hundred writes). A Block Blob takes
- *       no {@code AppendBlock}: an APPEND to it fails with 409 {@code InvalidBlobType}, as one to a
- *       file written through the Data Lake API does, until a CAS replaces it.
+ *       or the new one, and a writer that fails before the rename leaves the target untouched. A
+ *       rename is billed as an iterative write (about a hundred writes).
  * </ul>
  *
- * <p>This replaced the Data Lake {@code uploadWithResponse} CAS and the leased append + flush.
- * {@code uploadWithResponse} is three requests (create, which truncates the file, then append and
- * flush, only the first conditional), so a writer that died after the create left an empty file,
- * and readers could observe one mid-write. Data Lake append + flush lets concurrent writers
- * overwrite each other's uncommitted bytes, which the lease papered over. A file written through
- * the Data Lake API cannot be appended with {@code AppendBlock} (409 {@code InvalidBlobType}); a
- * CAS replaces it with an Append Blob.
+ * <p>As a Block Blob (block-blob, on any account; the only atomic replace on an account without a
+ * hierarchical namespace, where the Data Lake rename fails):
+ *
+ * <ul>
+ *   <li><b>CAS</b> is one Put Blob of a Block Blob, conditioned on the snapshot's ETag ({@code
+ *       If-Match}), or on the file's absence ({@code If-None-Match: *}) for a snapshot that has
+ *       seen no version, and carrying the content's MD5. The service replaces the blob whole or not
+ *       at all, so readers see the old file or the new one, and of N writers replacing one version
+ *       exactly one commits; the others fail on 412 (or 409 {@code BlobAlreadyExists}). One
+ *       request, billed as a write.
+ *   <li><b>APPEND</b> is not supported ({@link ADLSFileIO#supportsAppend(String)} is false): a
+ *       caller replaces the file whole for every change. Its {@code prepare} fails, sending
+ *       nothing.
+ * </ul>
+ *
+ * <p><b>CREATE</b> is one Put Blob of a Block Blob in either mode, conditioned on the file's
+ * absence ({@code If-None-Match: *}) whatever version the snapshot has seen, and carrying the
+ * content's MD5: of N writers creating one name exactly one commits; the others fail on 409 {@code
+ * BlobAlreadyExists} (or 412). Like a Data Lake create, it makes the file's parent directories.
+ *
+ * <p>Neither blob type replaces the other. Azure refuses a Put Blob onto an Append Blob, and an
+ * {@code AppendBlock} onto a Block Blob, with 409 {@code InvalidBlobType}: a Block Blob CAS onto a
+ * file an append-blob CAS wrote is refused (sent once, {@link
+ * SupportsAtomicOperations.StorageRefusedException}), and an APPEND onto a Block Blob (a CREATE's,
+ * a block-blob CAS's, or a file written through the Data Lake API) fails with the service's error
+ * rather than {@link SupportsAtomicOperations.AppendException}, which a caller would retry forever;
+ * an append-blob CAS (a rename) replaces either.
+ *
+ * <p>The Append Blob mode replaced the Data Lake {@code uploadWithResponse} CAS and the leased
+ * append + flush. {@code uploadWithResponse} is three requests (create, which truncates the file,
+ * then append and flush, only the first conditional), so a writer that died after the create left
+ * an empty file, and readers could observe one mid-write. Data Lake append + flush lets concurrent
+ * writers overwrite each other's uncommitted bytes, which the lease papered over.
  *
  * <p>Under SAS auth the rename has to carry the SAS in {@code x-ms-rename-source}. The SDK adds it
  * for clients built with a SAS token ({@code adls.sas-token.*}); {@link
@@ -108,6 +130,9 @@ class ADLSOutputFile extends BaseADLSFile implements AtomicOutputFile {
   // Builds the Data Lake client for another location in the same file system: CAS stages its
   // temp next to the target. Clients built through ADLSFileIO carry the SAS the rename needs.
   private final Function<String, DataLakeFileClient> clients;
+  // Whether atomic writes keep the file as a Block Blob (a CAS is one Put Blob, and nothing
+  // appends), asked when an atomic write is prepared: the FileIO may look the account up
+  private final BooleanSupplier blockBlobs;
 
   ADLSOutputFile(
       String location,
@@ -138,11 +163,34 @@ class ADLSOutputFile extends BaseADLSFile implements AtomicOutputFile {
       MetricsContext metrics,
       Function<String, DataLakeFileClient> clients,
       boolean appendLooksUp) {
+    this(
+        location,
+        fileClient,
+        azureProperties,
+        length,
+        conditions,
+        metrics,
+        clients,
+        appendLooksUp,
+        () -> false);
+  }
+
+  ADLSOutputFile(
+      String location,
+      DataLakeFileClient fileClient,
+      AzureProperties azureProperties,
+      long length,
+      DataLakeRequestConditions conditions,
+      MetricsContext metrics,
+      Function<String, DataLakeFileClient> clients,
+      boolean appendLooksUp,
+      BooleanSupplier blockBlobs) {
     super(location, fileClient, azureProperties, metrics);
     this.length = length;
     this.conditions = conditions;
     this.clients = clients;
     this.appendLooksUp = appendLooksUp;
+    this.blockBlobs = blockBlobs;
   }
 
   /**
@@ -178,6 +226,9 @@ class ADLSOutputFile extends BaseADLSFile implements AtomicOutputFile {
 
   @Override
   public CAS prepare(Supplier<InputStream> source, Strategy howto) {
+    if (howto == Strategy.APPEND && blockBlobs.getAsBoolean()) {
+      throw appendUnsupported();
+    }
     final ADLSChecksum checksum = new ADLSChecksum(howto);
     try (InputStream in = source.get();
         FileChecksumOutputStream chk =
@@ -194,11 +245,24 @@ class ADLSOutputFile extends BaseADLSFile implements AtomicOutputFile {
     ADLSChecksum token = (ADLSChecksum) checksum;
     switch (token.getStrategy()) {
       case CAS:
+        if (blockBlobs.getAsBoolean()) {
+          BlobRequestConditions replaced = null;
+          if (conditions != null) {
+            replaced =
+                new BlobRequestConditions()
+                    .setIfMatch(conditions.getIfMatch())
+                    .setIfNoneMatch(conditions.getIfNoneMatch());
+          }
+          return putBlob(token, source, replaced, false);
+        }
         return replaceDestObj(token, source);
       case APPEND:
+        if (blockBlobs.getAsBoolean()) {
+          throw appendUnsupported();
+        }
         return appendDestObj(token, source);
       case CREATE:
-        return createDestObj(token, source);
+        return putBlob(token, source, new BlobRequestConditions().setIfNoneMatch("*"), true);
       default:
         throw new UnsupportedOperationException("Unrecognized strategy: " + token.getStrategy());
     }
@@ -266,10 +330,15 @@ class ADLSOutputFile extends BaseADLSFile implements AtomicOutputFile {
   }
 
   /**
-   * One Put Blob of a Block Blob, conditioned on the file's absence whatever version the snapshot
-   * has seen, carrying the content's MD5 (the class comment).
+   * One Put Blob of a Block Blob, conditioned on {@code required}, carrying the content's MD5: a
+   * CREATE ({@code create}) on the file's absence whatever version the snapshot has seen, a
+   * block-blob CAS on the version the snapshot has seen, or its absence (the class comment).
    */
-  private ADLSInputFile createDestObj(ADLSChecksum checksum, Supplier<InputStream> source)
+  private ADLSInputFile putBlob(
+      ADLSChecksum checksum,
+      Supplier<InputStream> source,
+      BlobRequestConditions required,
+      boolean create)
       throws IOException {
     byte[] content;
     try (InputStream src = source.get()) {
@@ -297,7 +366,7 @@ class ADLSOutputFile extends BaseADLSFile implements AtomicOutputFile {
                       // The service rejects the blob (400 Md5Mismatch) if the bytes it got are not
                       // these.
                       .setContentMd5(checksum.contentChecksumBytes())
-                      .setRequestConditions(new BlobRequestConditions().setIfNoneMatch("*")),
+                      .setRequestConditions(required),
                   null,
                   ADLSAttempts.counting(attempts))
               .getValue()
@@ -308,9 +377,10 @@ class ADLSOutputFile extends BaseADLSFile implements AtomicOutputFile {
       if (412 == e.getStatusCode()
           || (409 == e.getStatusCode()
               && BlobErrorCode.BLOB_ALREADY_EXISTS.equals(e.getErrorCode()))) {
-        // the file exists: another writer's, or this write's own on an attempt before the SDK's
-        // last
-        throw new SupportsAtomicOperations.CASException("Location exists", e);
+        // the file exists (a CREATE, or a CAS asserting absence) or is another version (a CAS):
+        // another writer's, or this write's own on an attempt before the SDK's last
+        throw new SupportsAtomicOperations.CASException(
+            create ? "Location exists" : "Target modified", e);
       }
       if (throttled(e.getStatusCode())) {
         throw throttle(e, e.getStatusCode(), e.getErrorCode());
@@ -318,8 +388,25 @@ class ADLSOutputFile extends BaseADLSFile implements AtomicOutputFile {
       if (refused(e.getStatusCode()) && attempts.get() == 1) {
         throw refuse(e, e.getStatusCode(), e.getErrorCode());
       }
+      if (409 == e.getStatusCode()
+          && BlobErrorCode.INVALID_BLOB_TYPE.equals(e.getErrorCode())
+          && attempts.get() == 1) {
+        // An Append Blob, which an append-blob CAS wrote: Put Blob cannot replace it, however often
+        // it is sent. Nothing landed.
+        throw refuse(e, e.getStatusCode(), e.getErrorCode());
+      }
       throw e;
     }
+  }
+
+  /** An APPEND, in block-blob mode, where nothing appends: refused before anything is sent. */
+  private UnsupportedOperationException appendUnsupported() {
+    return new UnsupportedOperationException(
+        "Cannot append to "
+            + location()
+            + ": atomic writes keep it as a Block Blob ("
+            + AzureProperties.ADLS_ATOMIC_BLOB_TYPE
+            + "), which takes no appends");
   }
 
   /**

@@ -277,7 +277,13 @@ class S3Checksum implements CAS, FileChecksum {
 
 ## Azure ADLS Implementation
 
-Requires a hierarchical-namespace (ADLS Gen2) account. Atomic writes keep the target as an **Append Blob**, written through the Blob API, and replace it with a Data Lake **rename**.
+Atomic writes keep the target as one of two blob types (`adls.atomic.blob-type`):
+
+- `append-blob`: an **Append Blob**, written through the Blob API, appended with one `AppendBlock` and replaced with a Data Lake **rename**, which is atomic only on a hierarchical-namespace (ADLS Gen2) account.
+- `block-blob`: a **Block Blob** that one conditional Put Blob replaces, on any account. Nothing appends: `supportsAppend(location)` is false, and an APPEND fails in `prepare`, unsent.
+- `auto` (the default): `block-blob` on an account without a hierarchical namespace, where the rename fails, else `append-blob`; asked once an account (Get Account Information's `x-ms-is-hns-enabled` header).
+
+A CREATE is one Put Blob of a Block Blob in either mode.
 
 ### ADLSFileIO
 
@@ -293,16 +299,15 @@ public class ADLSFileIO implements DelegateFileIO, SupportsAtomicOperations {
             ADLSInputFile snapshot = (ADLSInputFile) replace;
             DataLakeRequestConditions conditions = snapshot.conditions();
             if (conditions == null) {
-                return new ADLSOutputFile(path, fileClient(path), azureProperties, -1L,
-                    new DataLakeRequestConditions().setIfNoneMatch("*"), metrics,
-                    this::fileClient, true);
+                return outputFile(path, -1L, new DataLakeRequestConditions().setIfNoneMatch("*"), true);
             }
-            return new ADLSOutputFile(
-                path, fileClient(path), azureProperties, replace.getLength(), conditions,
-                metrics, this::fileClient);  // builds the CAS temp's client, with the SAS the rename needs
+            return outputFile(path, replace.getLength(), conditions, false);
         }
-        return new ADLSOutputFile(path, fileClient(path), azureProperties, metrics, this::fileClient);
+        return outputFile(path, 0, null, false);
     }
+
+    // Each output file builds the CAS temp's client (with the SAS the rename needs) and asks
+    // whether the location keeps Block Blobs (adls.atomic.blob-type) when a write is prepared.
 }
 ```
 
@@ -310,11 +315,14 @@ public class ADLSFileIO implements DelegateFileIO, SupportsAtomicOperations {
 
 | Strategy | Requests | Precondition | Loser sees |
 |---|---|---|---|
-| APPEND | `AppendBlock` (1) | `x-ms-blob-condition-appendpos` = snapshot length, `If-Match` = snapshot ETag, `Content-MD5` of the block | 412 `ConditionNotMet` / `AppendPositionConditionNotMet` → `AppendException` |
-| CAS | create temp Append Blob, `AppendBlock` (one per ≤100 MiB), rename onto the target (3) | rename destination `If-Match` = snapshot ETag, or `If-None-Match: *` to create; source `If-Match` = temp ETag | 412 `ConditionNotMet` or 409 `PathAlreadyExists` → `CASException` |
+| APPEND (append-blob) | `AppendBlock` (1) | `x-ms-blob-condition-appendpos` = snapshot length, `If-Match` = snapshot ETag, `Content-MD5` of the block | 412 `ConditionNotMet` / `AppendPositionConditionNotMet` → `AppendException` |
+| CAS (append-blob) | create temp Append Blob, `AppendBlock` (one per ≤100 MiB), rename onto the target (3) | rename destination `If-Match` = snapshot ETag, or `If-None-Match: *` to create; source `If-Match` = temp ETag | 412 `ConditionNotMet` or 409 `PathAlreadyExists` → `CASException` |
+| CAS (block-blob) | Put Blob of a Block Blob (1) | `If-Match` = snapshot ETag, or `If-None-Match: *` to create; `Content-MD5` | 412 `ConditionNotMet` or 409 `BlobAlreadyExists` → `CASException`; 409 `InvalidBlobType` (the target is an Append Blob) on the only attempt → `StorageRefusedException` |
+| CREATE | Put Blob of a Block Blob (1) | `If-None-Match: *`; `Content-MD5` | 409 `BlobAlreadyExists` or 412 → `CASException` |
 
 - **APPEND** is a single conditional request: the service checks both conditions and applies the block in one step, so of N writers appending to the same snapshot exactly one commits, and the committed bytes are its own. No lease.
-- **CAS** never touches the target until the rename, which is atomic on an HNS account. A writer that fails earlier leaves the target as it was (the temp is deleted in a `finally`); readers see the old file or the new one. The temp is a hidden sibling of the target (`.<name>.cas-<uuid>.tmp`), so the rename stays within one directory. Before the rename, the staged content's MD5 is checked against the prepared token, so a source that changed since `prepare()` is never published.
+- **CAS by Put Blob** (block-blob) replaces the blob whole or not at all, in one request billed as a write: of N writers replacing one version exactly one commits, readers see the old blob or the new one, and a GET streaming the old version while a Put Blob lands ends with the old version's bytes (`AzureBlockBlobProbe`, on flat and hierarchical Standard accounts and a Premium one, 2026-12-10).
+- **CAS by rename** (append-blob) never touches the target until the rename, which is atomic on an HNS account. A writer that fails earlier leaves the target as it was (the temp is deleted in a `finally`); readers see the old file or the new one. The temp is a hidden sibling of the target (`.<name>.cas-<uuid>.tmp`), so the rename stays within one directory. Before the rename, the staged content's MD5 is checked against the prepared token, so a source that changed since `prepare()` is never published.
 - The rename keeps the temp's ETag and returns it, so the returned `InputFile` pins the new ETag without a HEAD (which could observe a later writer).
 - Append Blob writes go through a Blob API client built on the Data Lake client's own HTTP pipeline (credentials, policies, retries), at the blob endpoint.
 
@@ -333,6 +341,8 @@ The previous implementation used Data Lake writes. Both of its paths had problem
 - **SAS on the rename**: under SAS auth the rename must carry the SAS in `x-ms-rename-source`, which the service authorizes separately from the request. The SDK adds it for clients built with a SAS token (`adls.sas-token.*`); `VendedAzureSasCredentialPolicy` adds the vended token (without it, the rename fails with 403 `AuthorizationPermissionMismatch` whatever the token's permissions). Shared key and OAuth need nothing.
 - **50,000 appends per file**: an Append Blob holds at most 50,000 blocks; the next `AppendBlock` fails with 409 `BlockCountExceedsLimit`, which `ADLSOutputFile` throws as `SegmentLimitException`. A CAS (compaction) starts a fresh blob.
 - **Emulator**: Azurite has no Data Lake endpoint, so the CAS rename cannot run there; it does enforce the `AppendBlock` conditions.
+- **Flat namespace**: the rename fails on an account without a hierarchical namespace (404 `RenameDestinationParentPathNotFound` where the target's parent is no directory, 409 `InvalidSourceOrDestinationResourceType` onto one Create Directory made), so `append-blob` cannot replace there; `auto` takes `block-blob`. The rest of `ADLSFileIO` works there, `abfss://` and `wasbs://` alike: Data Lake creates, reads, `listPrefix`, deletes, `deletePrefix`.
+- **One blob type a file**: Azure refuses a Put Blob onto an Append Blob, and an `AppendBlock` or an Append Blob's creation onto a Block Blob, with 409 `InvalidBlobType`, with `If-Match` or without. So a file an `append-blob` CAS wrote takes no `block-blob` CAS (a refusal), and an APPEND onto a Block Blob fails with the service's error; only the rename replaces either type.
 
 ### Azure Checksums
 
