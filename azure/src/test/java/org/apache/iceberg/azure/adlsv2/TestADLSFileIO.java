@@ -19,6 +19,7 @@
 package org.apache.iceberg.azure.adlsv2;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -27,6 +28,7 @@ import com.azure.storage.file.datalake.DataLakeFileSystemClient;
 import java.io.IOException;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.iceberg.TestHelpers;
+import org.apache.iceberg.azure.AzureProperties;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
@@ -99,13 +101,46 @@ public class TestADLSFileIO {
     assertThat(inputFile).isNotNull();
   }
 
-  /** ADLS appends (an AppendBlock to the file's Append Blob) at every location. */
+  /**
+   * Where atomic writes keep Append Blobs, ADLS appends (an AppendBlock) at every location; where
+   * they keep Block Blobs, nowhere, and no append limit applies.
+   */
   @Test
-  public void testAppendsAreSupportedEverywhere() {
+  public void testAppendsFollowTheAtomicBlobType() {
+    String location = "abfs://container@account.dfs.core.windows.net/path/to/file";
+    ADLSFileIO appendBlobs = new ADLSFileIO(at -> mock(DataLakeFileSystemClient.class));
+    appendBlobs.initialize(
+        ImmutableMap.of(
+            AzureProperties.ADLS_ATOMIC_BLOB_TYPE, AzureProperties.ADLS_ATOMIC_APPEND_BLOB));
+    assertThat(appendBlobs.supportsAppend()).isTrue();
+    assertThat(appendBlobs.supportsAppend(location)).isTrue();
+
+    ADLSFileIO blockBlobs = new ADLSFileIO(at -> mock(DataLakeFileSystemClient.class));
+    blockBlobs.initialize(
+        ImmutableMap.of(
+            AzureProperties.ADLS_ATOMIC_BLOB_TYPE, AzureProperties.ADLS_ATOMIC_BLOCK_BLOB));
+    assertThat(blockBlobs.supportsAppend()).isFalse();
+    assertThat(blockBlobs.supportsAppend(location)).isFalse();
+    assertThat(blockBlobs.maxAppendBytes(location)).isZero();
+
+    assertThatThrownBy(
+            () ->
+                new ADLSFileIO(at -> mock(DataLakeFileSystemClient.class))
+                    .initialize(ImmutableMap.of(AzureProperties.ADLS_ATOMIC_BLOB_TYPE, "page")))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining(AzureProperties.ADLS_ATOMIC_BLOB_TYPE);
+  }
+
+  /**
+   * By default the account decides, so appends are by location only; an account that cannot say
+   * whether it has a hierarchical namespace keeps Append Blobs.
+   */
+  @Test
+  public void testByDefaultAppendsAreByLocation() {
     ADLSFileIO fileIO = new ADLSFileIO(location -> mock(DataLakeFileSystemClient.class));
     fileIO.initialize(ImmutableMap.of());
 
-    assertThat(fileIO.supportsAppend()).isTrue();
+    assertThat(fileIO.supportsAppend()).isFalse();
     assertThat(fileIO.supportsAppend("abfs://container@account.dfs.core.windows.net/path/to/file"))
         .isTrue();
   }

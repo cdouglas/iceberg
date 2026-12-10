@@ -57,7 +57,12 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-/** ADLS implementation of the {@link SupportsAtomicOperationsContractTest}. APPEND is supported. */
+/**
+ * ADLS implementation of the {@link SupportsAtomicOperationsContractTest}, in the blob type {@code
+ * ADLS_ATOMIC_BLOB_TYPE} names ({@link AzureProperties#ADLS_ATOMIC_BLOB_TYPE}; by default the
+ * account's: Block Blobs without a hierarchical namespace, which take no APPEND, else Append
+ * Blobs).
+ */
 public class AdlsFileIOAtomicTest extends SupportsAtomicOperationsContractTest {
 
   private static String runId;
@@ -82,6 +87,10 @@ public class AdlsFileIOAtomicTest extends SupportsAtomicOperationsContractTest {
       properties = Maps.newHashMap();
       properties.put(
           AzureProperties.ADLS_SAS_TOKEN_PREFIX + account + ".dfs.core.windows.net", sasToken);
+      String blobType = System.getenv("ADLS_ATOMIC_BLOB_TYPE");
+      if (blobType != null && !blobType.isBlank()) {
+        properties.put(AzureProperties.ADLS_ATOMIC_BLOB_TYPE, blobType);
+      }
     }
   }
 
@@ -202,6 +211,8 @@ public class AdlsFileIOAtomicTest extends SupportsAtomicOperationsContractTest {
    */
   @Test
   void mixedAppendAndCasRaceLeavesOneWinner() throws Exception {
+    Assumptions.assumeTrue(
+        supportsAppend(), "atomic writes keep Block Blobs, which take no APPEND");
     String location = randomLocation("mixed-race");
     SupportsAtomicOperations io = newFileIO();
     int writers = 8;
@@ -255,6 +266,7 @@ public class AdlsFileIOAtomicTest extends SupportsAtomicOperationsContractTest {
   /** A CAS that loses its race deletes its staged temp: nothing but the target is left behind. */
   @Test
   void lostCasLeavesNoTemp() throws IOException {
+    Assumptions.assumeTrue(supportsAppend(), "a Block Blob CAS stages no temp");
     String location = randomLocation("lost-cas");
     SupportsAtomicOperations io = newFileIO();
     try {
@@ -297,6 +309,8 @@ public class AdlsFileIOAtomicTest extends SupportsAtomicOperationsContractTest {
    */
   @Test
   void dataLakeWrittenFileAcceptsAppendsAfterCas() throws IOException {
+    Assumptions.assumeTrue(
+        supportsAppend(), "atomic writes keep Block Blobs, which take no APPEND");
     String location = randomLocation("dfs-then-cas");
     ADLSFileIO io = (ADLSFileIO) newFileIO();
     try {
@@ -341,6 +355,8 @@ public class AdlsFileIOAtomicTest extends SupportsAtomicOperationsContractTest {
    */
   @Test
   void aCreateWritesABlockBlob() throws IOException {
+    Assumptions.assumeTrue(
+        supportsAppend(), "atomic writes keep Block Blobs, which take no APPEND");
     String location = randomLocation("create-block-blob");
     ADLSFileIO io = (ADLSFileIO) newFileIO();
     try {
@@ -456,6 +472,199 @@ public class AdlsFileIOAtomicTest extends SupportsAtomicOperationsContractTest {
       }
     } finally {
       pool.shutdownNow();
+    }
+  }
+
+  // ─── ADLS Block Blob behavior tests ──────────────────────────────────────────────────────────
+  //
+  // Where atomic writes keep Block Blobs, a CAS is one Put Blob and nothing appends.
+
+  /**
+   * By default the account decides: Block Blobs on an account without a hierarchical namespace,
+   * where no rename is atomic, else Append Blobs; the FileIO asks the account once.
+   */
+  @Test
+  void byDefaultTheAccountChoosesTheBlobType() {
+    Map<String, String> auto = Maps.newHashMap(properties);
+    auto.remove(AzureProperties.ADLS_ATOMIC_BLOB_TYPE);
+    ADLSFileIO io = new ADLSFileIO(auto);
+    String location = randomLocation("auto");
+    boolean hierarchical =
+        new com.azure.storage.blob.BlobServiceClientBuilder()
+            .endpoint("https://" + account + ".blob.core.windows.net")
+            .sasToken(sasToken)
+            .buildClient()
+            .getAccountInfo()
+            .isHierarchicalNamespaceEnabled();
+    assertThat(io.supportsAppend(location)).isEqualTo(hierarchical);
+    assertThat(io.supportsAppend()).as("by location, not for every one").isFalse();
+    assertThat(io.maxAppendBytes(location) > 0).isEqualTo(hierarchical);
+  }
+
+  /**
+   * A Block Blob CAS is one Put Blob: the object is a Block Blob after it, and an APPEND to it is
+   * refused before anything is sent, leaving it as it was.
+   */
+  @Test
+  void aBlockBlobCasLeavesABlockBlobThatTakesNoAppend() throws IOException {
+    Assumptions.assumeFalse(supportsAppend(), "atomic writes keep Append Blobs");
+    String location = randomLocation("block-cas");
+    ADLSFileIO io = (ADLSFileIO) newFileIO();
+    try {
+      InputFile created = createAtomically(io, location, "v1|".getBytes(StandardCharsets.UTF_8));
+      byte[] v2 = "v2|".getBytes(StandardCharsets.UTF_8);
+      AtomicOutputFile out = io.newOutputFile(created);
+      InputFile replaced =
+          out.writeAtomic(
+              out.prepare(() -> new ByteArrayInputStream(v2), AtomicOutputFile.Strategy.CAS),
+              () -> new ByteArrayInputStream(v2));
+      assertThat(
+              ADLSOutputFile.blockBlob(((ADLSInputFile) replaced).fileClient())
+                  .getProperties()
+                  .getBlobType())
+          .isEqualTo(BlobType.BLOCK_BLOB);
+
+      AtomicOutputFile append = io.newOutputFile(replaced);
+      assertThatThrownBy(
+              () ->
+                  append.prepare(
+                      () -> new ByteArrayInputStream(v2), AtomicOutputFile.Strategy.APPEND))
+          .isInstanceOf(UnsupportedOperationException.class);
+      assertThat(read(io.newInputFile(location))).isEqualTo(v2);
+    } finally {
+      io.deleteFile(location);
+    }
+  }
+
+  /**
+   * A Block Blob CAS onto an Append Blob (an append-blob CAS's object) is refused, sent once
+   * ({@link SupportsAtomicOperations.StorageRefusedException}: Azure answers 409 InvalidBlobType
+   * however often it is sent), and leaves the object as it was.
+   */
+  @Test
+  void aBlockBlobCasOntoAnAppendBlobIsRefused() throws IOException {
+    Assumptions.assumeFalse(supportsAppend(), "atomic writes keep Append Blobs");
+    String location = randomLocation("block-cas-onto-append");
+    ADLSFileIO io = (ADLSFileIO) newFileIO();
+    try {
+      ADLSInputFile file = (ADLSInputFile) io.newInputFile(location);
+      com.azure.storage.blob.specialized.AppendBlobClient appendBlob =
+          ADLSOutputFile.appendBlob(file.fileClient());
+      appendBlob.create();
+      appendBlob.appendBlock(new ByteArrayInputStream(new byte[] {1, 2, 3}), 3);
+      InputFile seen = io.newInputFile(location);
+      seen.getLength();
+      byte[] replacement = "replacement".getBytes(StandardCharsets.UTF_8);
+      AtomicOutputFile out = io.newOutputFile(seen);
+      assertThatThrownBy(
+              () ->
+                  out.writeAtomic(
+                      out.prepare(
+                          () -> new ByteArrayInputStream(replacement),
+                          AtomicOutputFile.Strategy.CAS),
+                      () -> new ByteArrayInputStream(replacement)))
+          .isInstanceOf(SupportsAtomicOperations.StorageRefusedException.class)
+          .hasMessageContaining("InvalidBlobType");
+      assertThat(read(io.newInputFile(location))).isEqualTo(new byte[] {1, 2, 3});
+    } finally {
+      io.deleteFile(location);
+    }
+  }
+
+  /**
+   * Writers replacing one version by Block Blob CAS while readers poll it: exactly one lands each
+   * round, the object is its bytes, and every read is one whole version, or fails as stale where a
+   * replace landed between its requests (payloads larger than one block of a Data Lake read).
+   */
+  @Test
+  void aBlockBlobCasRaceLandsOneWholeObject() throws Exception {
+    Assumptions.assumeFalse(supportsAppend(), "atomic writes keep Append Blobs");
+    int writers = 8;
+    int readers = 4;
+    String location = randomLocation("block-cas-race");
+    ExecutorService pool = Executors.newFixedThreadPool(writers + readers);
+    try {
+      List<byte[]> versions = new java.util.concurrent.CopyOnWriteArrayList<>();
+      byte[] base = "base".getBytes(StandardCharsets.UTF_8);
+      versions.add(base);
+      createAtomically(newFileIO(), location, base);
+      for (int round = 0; round < 3; round++) {
+        InputFile snapshot = newFileIO().newInputFile(location);
+        snapshot.getLength();
+        List<byte[]> payloads = Lists.newArrayList();
+        for (int w = 0; w < writers; w++) {
+          byte[] payload = new byte[(5 << 20) + w];
+          new Random(round * 100L + w).nextBytes(payload);
+          payloads.add(payload);
+          versions.add(payload);
+        }
+        CyclicBarrier start = new CyclicBarrier(writers + readers);
+        java.util.concurrent.atomic.AtomicBoolean done =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+        List<Future<Integer>> results = Lists.newArrayList();
+        for (int w = 0; w < writers; w++) {
+          int writer = w;
+          results.add(
+              pool.submit(
+                  () -> {
+                    SupportsAtomicOperations own = newFileIO();
+                    AtomicOutputFile out = own.newOutputFile(snapshot);
+                    byte[] payload = payloads.get(writer);
+                    CAS token =
+                        out.prepare(
+                            () -> new ByteArrayInputStream(payload), AtomicOutputFile.Strategy.CAS);
+                    start.await();
+                    try {
+                      out.writeAtomic(token, () -> new ByteArrayInputStream(payload));
+                      return writer;
+                    } catch (SupportsAtomicOperations.CASException e) {
+                      return -1;
+                    }
+                  }));
+        }
+        List<Future<Integer>> seen = Lists.newArrayList();
+        for (int r = 0; r < readers; r++) {
+          seen.add(
+              pool.submit(
+                  () -> {
+                    SupportsAtomicOperations own = newFileIO();
+                    int reads = 0;
+                    start.await();
+                    while (!done.get()) {
+                      byte[] bytes;
+                      try {
+                        bytes = read(own.newInputFile(location));
+                      } catch (SupportsAtomicOperations.StaleReadException e) {
+                        // a replace landed between the read's requests (4 MiB each): it reads
+                        // again, as the log does
+                        continue;
+                      }
+                      assertThat(versions.stream().anyMatch(v -> Arrays.equals(v, bytes)))
+                          .as("a read during the race is a whole version")
+                          .isTrue();
+                      reads += 1;
+                    }
+                    return reads;
+                  }));
+        }
+        int winner = -1;
+        for (Future<Integer> result : results) {
+          int landed = result.get();
+          if (landed >= 0) {
+            assertThat(winner).as("writers that landed in round %s", round).isEqualTo(-1);
+            winner = landed;
+          }
+        }
+        done.set(true);
+        for (Future<Integer> reads : seen) {
+          reads.get();
+        }
+        assertThat(winner).as("a writer landed in round %s", round).isNotEqualTo(-1);
+        assertThat(read(newFileIO().newInputFile(location))).isEqualTo(payloads.get(winner));
+      }
+    } finally {
+      pool.shutdownNow();
+      newFileIO().deleteFile(location);
     }
   }
 
