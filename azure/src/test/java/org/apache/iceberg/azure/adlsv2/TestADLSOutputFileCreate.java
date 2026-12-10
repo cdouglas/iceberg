@@ -67,10 +67,12 @@ import reactor.core.publisher.Mono;
 
 /**
  * A CREATE is one Put Blob of a Block Blob, conditioned on the file's absence whatever version the
- * snapshot has seen, carrying the content's MD5; it stages nothing and renames nothing. An object
- * that exists fails it as a conflict, throttling and transient server errors as a throttle, and a
- * client error sent once as a refusal. The Blob API's requests go through the SDK to a stub of the
- * service, which records each and answers as a test says.
+ * snapshot has seen, carrying the content's MD5; it stages nothing and renames nothing. So is a CAS
+ * where atomic writes keep Block Blobs, conditioned on the version the snapshot has seen (or the
+ * file's absence), and an APPEND there sends nothing. An object that exists fails it as a conflict,
+ * throttling and transient server errors as a throttle, and a client error sent once as a refusal.
+ * The Blob API's requests go through the SDK to a stub of the service, which records each and
+ * answers as a test says.
  */
 class TestADLSOutputFileCreate {
 
@@ -212,6 +214,135 @@ class TestADLSOutputFileCreate {
         .isInstanceOf(IOException.class)
         .hasMessageContaining("changed since prepare()");
     assertThat(sent).isEmpty();
+  }
+
+  @Test
+  void aBlockBlobCasIsOnePutBlobConditionedOnTheVersion() throws IOException {
+    for (boolean seen : new boolean[] {false, true}) {
+      List<HttpRequest> sent = Lists.newArrayList();
+      List<byte[]> bodies = Lists.newArrayList();
+      DataLakeFileClient file =
+          file(
+              List.of(new ADLSAttempts()),
+              request -> {
+                sent.add(request);
+                bodies.add(request.getBodyAsBinaryData().toBytes());
+                return created(request);
+              });
+
+      AtomicOutputFile out = seen ? pinnedBlock(file) : unseenBlock(file);
+      InputFile written =
+          out.writeAtomic(
+              out.prepare(() -> new ByteArrayInputStream(BYTES), AtomicOutputFile.Strategy.CAS),
+              () -> new ByteArrayInputStream(BYTES));
+
+      assertThat(sent).as("requests, from a snapshot that has seen %s", seen).hasSize(1);
+      HttpRequest put = sent.get(0);
+      assertThat(put.getHttpMethod()).isEqualTo(HttpMethod.PUT);
+      assertThat(put.getUrl().getHost()).isEqualTo("account.blob.core.windows.net");
+      assertThat(put.getUrl().getQuery()).as("a Put Blob, not another operation").isNull();
+      assertThat(put.getHeaders().getValue(HttpHeaderName.fromString("x-ms-blob-type")))
+          .isEqualTo("BlockBlob");
+      assertThat(put.getHeaders().getValue(HttpHeaderName.IF_MATCH))
+          .isEqualTo(seen ? "\"e0\"" : null);
+      assertThat(put.getHeaders().getValue(HttpHeaderName.IF_NONE_MATCH))
+          .isEqualTo(seen ? null : "*");
+      assertThat(put.getHeaders().getValue(HttpHeaderName.CONTENT_MD5))
+          .isEqualTo(Base64.getEncoder().encodeToString(md5(BYTES)));
+      assertThat(bodies.get(0)).isEqualTo(BYTES);
+      assertThat(written.getLength()).isEqualTo(BYTES.length);
+      assertThat(((ADLSInputFile) written).conditions().getIfMatch()).isEqualTo("\"c1\"");
+    }
+  }
+
+  /** Another version, or a file where the snapshot saw none: Put Blob answers 412 or 409. */
+  @ParameterizedTest
+  @CsvSource({"412, ConditionNotMet", "409, BlobAlreadyExists"})
+  void aBlockBlobCasThatLostIsAConflict(int status, String code) {
+    DataLakeFileClient file = file(List.of(new ADLSAttempts()), r -> error(r, status, code));
+
+    assertThatThrownBy(() -> cas(pinnedBlock(file), BYTES))
+        .isExactlyInstanceOf(SupportsAtomicOperations.CASException.class)
+        .hasMessageContaining("Target modified");
+  }
+
+  /**
+   * An Append Blob (an append-blob CAS's file): Put Blob answers 409 InvalidBlobType however often
+   * it is sent, so sent once it is a refusal; after an SDK retry, whose first attempt may have
+   * landed, it proves nothing and propagates.
+   */
+  @Test
+  void aBlockBlobCasOntoAnAppendBlobIsRefusedOnItsOnlyAttempt() {
+    DataLakeFileClient file =
+        file(List.of(new ADLSAttempts()), r -> error(r, 409, "InvalidBlobType"));
+    assertThatThrownBy(() -> cas(pinnedBlock(file), BYTES))
+        .isExactlyInstanceOf(SupportsAtomicOperations.StorageRefusedException.class)
+        .hasMessageContaining("409 InvalidBlobType");
+
+    Deque<Integer> statuses = new ArrayDeque<>(List.of(503, 409));
+    DataLakeFileClient retried =
+        file(
+            List.of(retries(), new ADLSAttempts()),
+            request -> {
+              int status = statuses.remove();
+              return error(request, status, status == 503 ? "ServerBusy" : "InvalidBlobType");
+            });
+    assertThatThrownBy(() -> cas(pinnedBlock(retried), BYTES))
+        .isExactlyInstanceOf(BlobStorageException.class);
+  }
+
+  /** An APPEND where atomic writes keep Block Blobs is refused before anything is sent. */
+  @Test
+  void anAppendToABlockBlobSendsNothing() {
+    List<HttpRequest> sent = Lists.newArrayList();
+    DataLakeFileClient file =
+        file(
+            List.of(new ADLSAttempts()),
+            request -> {
+              sent.add(request);
+              return created(request);
+            });
+    assertThatThrownBy(
+            () ->
+                pinnedBlock(file)
+                    .prepare(
+                        () -> new ByteArrayInputStream(BYTES), AtomicOutputFile.Strategy.APPEND))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining(AzureProperties.ADLS_ATOMIC_BLOB_TYPE);
+    assertThat(sent).isEmpty();
+  }
+
+  private static InputFile cas(AtomicOutputFile out, byte[] bytes) throws IOException {
+    CAS token = out.prepare(() -> new ByteArrayInputStream(bytes), AtomicOutputFile.Strategy.CAS);
+    return out.writeAtomic(token, () -> new ByteArrayInputStream(bytes));
+  }
+
+  /** An output file pinned to version {@code e0} of 10 bytes, keeping Block Blobs. */
+  private static ADLSOutputFile pinnedBlock(DataLakeFileClient file) {
+    return new ADLSOutputFile(
+        LOCATION,
+        file,
+        new AzureProperties(),
+        10L,
+        new DataLakeRequestConditions().setIfMatch("\"e0\""),
+        MetricsContext.nullMetrics(),
+        TestADLSOutputFileCreate::noTemp,
+        false,
+        () -> true);
+  }
+
+  /** An output file from a snapshot that has seen no version, keeping Block Blobs. */
+  private static ADLSOutputFile unseenBlock(DataLakeFileClient file) {
+    return new ADLSOutputFile(
+        LOCATION,
+        file,
+        new AzureProperties(),
+        -1L,
+        new DataLakeRequestConditions().setIfNoneMatch("*"),
+        MetricsContext.nullMetrics(),
+        TestADLSOutputFileCreate::noTemp,
+        true,
+        () -> true);
   }
 
   private static InputFile create(AtomicOutputFile out, byte[] bytes) throws IOException {

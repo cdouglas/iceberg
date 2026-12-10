@@ -19,7 +19,9 @@
 package org.apache.iceberg.azure.adlsv2;
 
 import com.azure.core.http.HttpClient;
+import com.azure.core.http.HttpHeaderName;
 import com.azure.core.util.Context;
+import com.azure.storage.blob.BlobContainerClientBuilder;
 import com.azure.storage.file.datalake.DataLakeFileClient;
 import com.azure.storage.file.datalake.DataLakeFileSystemClient;
 import com.azure.storage.file.datalake.DataLakeFileSystemClientBuilder;
@@ -57,6 +59,8 @@ public class ADLSFileIO implements DelegateFileIO, SupportsAtomicOperations {
       "org.apache.iceberg.hadoop.HadoopMetricsContext";
 
   private static final HttpClient HTTP = HttpClient.createDefault();
+  private static final HttpHeaderName IS_HNS_ENABLED =
+      HttpHeaderName.fromString("x-ms-is-hns-enabled");
 
   private AzureProperties azureProperties;
   private MetricsContext metrics = MetricsContext.nullMetrics();
@@ -64,6 +68,8 @@ public class ADLSFileIO implements DelegateFileIO, SupportsAtomicOperations {
   private VendedAdlsCredentialProvider vendedAdlsCredentialProvider;
   private SerializableFunction<ADLSLocation, DataLakeFileSystemClient> clientSupplier;
   private transient volatile Map<String, DataLakeFileSystemClient> clientCache;
+  // Per account, whether atomic writes keep objects as Block Blobs (adls.atomic.blob-type)
+  private transient volatile Map<String, Boolean> blockBlobsByAccount;
 
   /**
    * No-arg constructor to load the FileIO dynamically.
@@ -111,13 +117,106 @@ public class ADLSFileIO implements DelegateFileIO, SupportsAtomicOperations {
 
   @Override
   public OutputFile newOutputFile(String path) {
-    return new ADLSOutputFile(path, fileClient(path), azureProperties, metrics, this::fileClient);
+    return outputFile(path, 0, null, false);
   }
 
-  /** An append is one {@code AppendBlock}, whose limit is set by the client's service version. */
+  /**
+   * An append is one {@code AppendBlock}, whose limit is set by the client's service version; where
+   * atomic writes keep Block Blobs nothing appends, and no limit applies.
+   */
   @Override
   public long maxAppendBytes(String location) {
+    if (blockBlobs(location)) {
+      return 0L;
+    }
     return ADLSOutputFile.appendBlob(fileClient(location)).getMaxAppendBlockBytes();
+  }
+
+  /**
+   * Whether every location appends: only where atomic writes keep Append Blobs whatever the account
+   * ({@link AzureProperties#ADLS_ATOMIC_BLOB_TYPE} append-blob). By default the answer depends on
+   * the account, which {@link #supportsAppend(String)} asks.
+   */
+  @Override
+  public boolean supportsAppend() {
+    return AzureProperties.ADLS_ATOMIC_APPEND_BLOB.equals(azureProperties.atomicBlobType());
+  }
+
+  /** Whether the location's atomic writes keep Append Blobs, which take an APPEND. */
+  @Override
+  public boolean supportsAppend(String location) {
+    return !blockBlobs(location);
+  }
+
+  /**
+   * Whether atomic writes at {@code location} keep the object as a Block Blob ({@link
+   * AzureProperties#ADLS_ATOMIC_BLOB_TYPE}): as configured, or by default where the account has no
+   * hierarchical namespace, which no atomic rename works without. The account is asked once (Get
+   * Account Information, a request billed as other); an answer it cannot give leaves Append Blobs.
+   */
+  boolean blockBlobs(String location) {
+    String type = azureProperties.atomicBlobType();
+    if (!AzureProperties.ADLS_ATOMIC_AUTO.equals(type)) {
+      return AzureProperties.ADLS_ATOMIC_BLOCK_BLOB.equals(type);
+    }
+    if (blockBlobsByAccount == null) {
+      synchronized (this) {
+        if (blockBlobsByAccount == null) {
+          blockBlobsByAccount = Maps.newConcurrentMap();
+        }
+      }
+    }
+    ADLSLocation at = new ADLSLocation(location);
+    return blockBlobsByAccount.computeIfAbsent(at.storageAccount(), k -> flatNamespace(at));
+  }
+
+  private boolean flatNamespace(ADLSLocation location) {
+    DataLakeFileSystemClient fs = client(location);
+    String hierarchical;
+    try {
+      // The header, not the model: the container client's StorageAccountInfo reports false
+      // whatever the header says (azure-storage-blob 12.35.0)
+      hierarchical =
+          new BlobContainerClientBuilder()
+              .pipeline(fs.getHttpPipeline())
+              .endpoint(
+                  fs.getFileSystemUrl().replaceFirst("^(https?://[^/]*?)\\.dfs\\.", "$1.blob."))
+              .buildClient()
+              .getAccountInfoWithResponse(null, Context.NONE)
+              .getHeaders()
+              .getValue(IS_HNS_ENABLED);
+    } catch (RuntimeException e) {
+      LOG.warn(
+          "Cannot tell whether {} has a hierarchical namespace; atomic writes keep Append Blobs, "
+              + "which need one (set {})",
+          location.storageAccount(),
+          AzureProperties.ADLS_ATOMIC_BLOB_TYPE,
+          e);
+      return false;
+    }
+    if (hierarchical == null) {
+      LOG.warn(
+          "{} does not say whether it has a hierarchical namespace; atomic writes keep Append "
+              + "Blobs, which need one (set {})",
+          location.storageAccount(),
+          AzureProperties.ADLS_ATOMIC_BLOB_TYPE);
+      return false;
+    }
+    return "false".equalsIgnoreCase(hierarchical);
+  }
+
+  private ADLSOutputFile outputFile(
+      String path, long length, DataLakeRequestConditions conditions, boolean appendLooksUp) {
+    return new ADLSOutputFile(
+        path,
+        fileClient(path),
+        azureProperties,
+        length,
+        conditions,
+        metrics,
+        this::fileClient,
+        appendLooksUp,
+        () -> blockBlobs(path));
   }
 
   /**
@@ -135,32 +234,21 @@ public class ADLSFileIO implements DelegateFileIO, SupportsAtomicOperations {
       ADLSInputFile snapshot = (ADLSInputFile) replace;
       // The version the snapshot has seen, taken without a request. If-Match pins one that
       // existed, whose length is the snapshot's own (a write's, or what a lookup or read saw). One
-      // that has seen none assumes the file is absent: a CAS from it renames onto the file with
-      // If-None-Match: *, and an append looks the file up when it writes.
+      // that has seen none assumes the file is absent: a CAS from it lands with If-None-Match: *,
+      // and an append looks the file up when it writes.
       DataLakeRequestConditions conditions = snapshot.conditions();
       if (conditions == null) {
         Long known = snapshot.knownLength();
-        return new ADLSOutputFile(
+        return outputFile(
             path,
-            fileClient(path),
-            azureProperties,
             known != null ? known : -1L,
             new DataLakeRequestConditions().setIfNoneMatch("*"),
-            metrics,
-            this::fileClient,
             true);
       }
       final long objLength = conditions.getIfMatch() != null ? replace.getLength() : -1L;
-      return new ADLSOutputFile(
-          path,
-          fileClient(path),
-          azureProperties,
-          objLength,
-          conditions,
-          metrics,
-          this::fileClient);
+      return outputFile(path, objLength, conditions, false);
     }
-    return new ADLSOutputFile(path, fileClient(path), azureProperties, metrics, this::fileClient);
+    return outputFile(path, 0, null, false);
   }
 
   @Override
