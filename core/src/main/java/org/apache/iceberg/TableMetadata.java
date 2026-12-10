@@ -33,6 +33,7 @@ import java.util.stream.Stream;
 import org.apache.iceberg.encryption.EncryptedKey;
 import org.apache.iceberg.encryption.EncryptionUtil;
 import org.apache.iceberg.exceptions.ValidationException;
+import org.apache.iceberg.relocated.com.google.common.annotations.VisibleForTesting;
 import org.apache.iceberg.relocated.com.google.common.base.MoreObjects;
 import org.apache.iceberg.relocated.com.google.common.base.Objects;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
@@ -338,7 +339,6 @@ public class TableMetadata implements Serializable {
         changes);
   }
 
-  @SuppressWarnings("checkstyle:CyclomaticComplexity")
   TableMetadata(
       String metadataFileLocation,
       int formatVersion,
@@ -368,6 +368,80 @@ public class TableMetadata implements Serializable {
       long nextRowId,
       List<EncryptedKey> encryptionKeys,
       List<MetadataUpdate> changes) {
+    this(
+        metadataFileLocation,
+        formatVersion,
+        uuid,
+        location,
+        lastSequenceNumber,
+        lastUpdatedMillis,
+        lastColumnId,
+        currentSchemaId,
+        schemas,
+        lastSchemaId,
+        defaultSpecId,
+        specs,
+        lastSpecId,
+        lastAssignedPartitionId,
+        defaultSortOrderId,
+        sortOrders,
+        properties,
+        currentSnapshotId,
+        snapshots,
+        snapshotsSupplier,
+        snapshotLog,
+        previousFiles,
+        refs,
+        statisticsFiles,
+        partitionStatisticsFiles,
+        nextRowId,
+        encryptionKeys,
+        changes,
+        null);
+  }
+
+  /**
+   * Table metadata that a {@link Builder} built from {@code base}, or that has no base when {@code
+   * base} is null.
+   *
+   * <p>Snapshots and snapshot log entries that the builder appended to the base's, sharing them
+   * (see {@link AppendedList}), are checked as the base's were and the snapshots indexed by
+   * extending the base's index, so that a build costs what it changed rather than the table's
+   * history: the base's own were checked when it was made, and the checks they passed then they
+   * pass again, as each compares an item only with its neighbour, with the last, or with the last
+   * sequence number, which is not below the base's. Other lists are checked and indexed whole.
+   */
+  @SuppressWarnings("checkstyle:CyclomaticComplexity")
+  private TableMetadata(
+      String metadataFileLocation,
+      int formatVersion,
+      String uuid,
+      String location,
+      long lastSequenceNumber,
+      long lastUpdatedMillis,
+      int lastColumnId,
+      int currentSchemaId,
+      List<Schema> schemas,
+      int lastSchemaId,
+      int defaultSpecId,
+      List<PartitionSpec> specs,
+      int lastSpecId,
+      int lastAssignedPartitionId,
+      int defaultSortOrderId,
+      List<SortOrder> sortOrders,
+      Map<String, String> properties,
+      long currentSnapshotId,
+      List<Snapshot> snapshots,
+      SerializableSupplier<List<Snapshot>> snapshotsSupplier,
+      List<HistoryEntry> snapshotLog,
+      List<MetadataLogEntry> previousFiles,
+      Map<String, SnapshotRef> refs,
+      List<StatisticsFile> statisticsFiles,
+      List<PartitionStatisticsFile> partitionStatisticsFiles,
+      long nextRowId,
+      List<EncryptedKey> encryptionKeys,
+      List<MetadataUpdate> changes,
+      TableMetadata base) {
     Preconditions.checkArgument(
         specs != null && !specs.isEmpty(), "Partition specs cannot be null or empty");
     Preconditions.checkArgument(
@@ -436,7 +510,7 @@ public class TableMetadata implements Serializable {
     // changes are carried through until metadata is read from a file
     this.changes = changes;
 
-    this.snapshotsById = indexAndValidateSnapshots(snapshots, lastSequenceNumber);
+    this.snapshotsById = indexAndValidateSnapshots(snapshots, lastSequenceNumber, base);
     this.schemasById = indexSchemas();
     this.specsById = PartitionUtil.indexSpecs(specs);
     this.sortOrdersById = indexSortOrders(sortOrders);
@@ -448,7 +522,7 @@ public class TableMetadata implements Serializable {
     this.nextRowId = nextRowId;
 
     HistoryEntry last = null;
-    for (HistoryEntry logEntry : snapshotLog) {
+    for (HistoryEntry logEntry : uncheckedSnapshotLog(snapshotLog, base)) {
       if (last != null) {
         Preconditions.checkArgument(
             (logEntry.timestampMillis() - last.timestampMillis()) >= -ONE_MINUTE,
@@ -968,6 +1042,51 @@ public class TableMetadata implements Serializable {
     return builder.build().bind(schema);
   }
 
+  /**
+   * Indexes {@code snapshots}, checking each snapshot that {@code base}'s were not: all of them,
+   * or, where {@code snapshots} appends to {@code base}'s and {@code base}'s were checked against a
+   * last sequence number no higher, the appended ones, indexed by extending {@code base}'s index.
+   */
+  private static Map<Long, Snapshot> indexAndValidateSnapshots(
+      List<Snapshot> snapshots, long lastSequenceNumber, TableMetadata base) {
+    if (base != null
+        && lastSequenceNumber >= base.lastSequenceNumber
+        && snapshots instanceof AppendedList) {
+      AppendedList<Snapshot> appended = (AppendedList<Snapshot>) snapshots;
+      List<Snapshot> checked = base.snapshots;
+      if (appended.extendsList(checked)) {
+        for (int pos = checked.size(); pos < appended.size(); pos += 1) {
+          Snapshot snap = appended.get(pos);
+          ValidationException.check(
+              snap.sequenceNumber() <= lastSequenceNumber,
+              "Invalid snapshot with sequence number %s greater than last sequence number %s",
+              snap.sequenceNumber(),
+              lastSequenceNumber);
+        }
+
+        return appended.asMap();
+      }
+    }
+
+    return indexAndValidateSnapshots(snapshots, lastSequenceNumber);
+  }
+
+  /**
+   * The entries of {@code snapshotLog} to check for order, after the one before them: all of them,
+   * or, where {@code snapshotLog} appends to {@code base}'s, the last of {@code base}'s and those
+   * after it.
+   */
+  private static List<HistoryEntry> uncheckedSnapshotLog(
+      List<HistoryEntry> snapshotLog, TableMetadata base) {
+    if (base != null
+        && snapshotLog instanceof AppendedList
+        && ((AppendedList<HistoryEntry>) snapshotLog).extendsList(base.snapshotLog)) {
+      return snapshotLog.subList(Math.max(0, base.snapshotLog.size() - 1), snapshotLog.size());
+    }
+
+    return snapshotLog;
+  }
+
   private static Map<Long, Snapshot> indexAndValidateSnapshots(
       List<Snapshot> snapshots, long lastSequenceNumber) {
     ImmutableMap.Builder<Long, Snapshot> builder = ImmutableMap.builder();
@@ -1058,6 +1177,8 @@ public class TableMetadata implements Serializable {
     private List<SortOrder> sortOrders;
     private final Map<String, String> properties;
     private long currentSnapshotId;
+    // the base's snapshots and those added to them (an AppendedList), until the builder changes
+    // them otherwise, when it copies them (see ownSnapshots)
     private List<Snapshot> snapshots;
     private SerializableSupplier<List<Snapshot>> snapshotsSupplier;
     private boolean snapshotsLoaded;
@@ -1073,17 +1194,18 @@ public class TableMetadata implements Serializable {
     private final int startingChangeCount;
     private boolean discardChanges = false;
     private boolean snapshotsSupplierChanged = false;
+    private boolean checkAllSnapshots = false;
     private Integer lastAddedSchemaId = null;
     private Integer lastAddedSpecId = null;
     private Integer lastAddedOrderId = null;
 
     // handled in build
-    private final List<HistoryEntry> snapshotLog;
+    private AppendedList<HistoryEntry> snapshotLog;
     private String previousFileLocation;
     private final List<MetadataLogEntry> previousFiles;
 
     // indexes for convenience
-    private final Map<Long, Snapshot> snapshotsById;
+    private Map<Long, Snapshot> snapshotsById;
     private final Map<Integer, Schema> schemasById;
     private final Map<Integer, PartitionSpec> specsById;
     private final Map<Integer, SortOrder> sortOrdersById;
@@ -1109,7 +1231,7 @@ public class TableMetadata implements Serializable {
       this.currentSnapshotId = -1;
       this.changes = Lists.newArrayList();
       this.startingChangeCount = 0;
-      this.snapshotLog = Lists.newArrayList();
+      this.snapshotLog = AppendedList.of(ImmutableList.of());
       this.previousFiles = Lists.newArrayList();
       this.encryptionKeys = Lists.newArrayList();
       this.refs = Maps.newHashMap();
@@ -1143,14 +1265,17 @@ public class TableMetadata implements Serializable {
       this.properties = Maps.newHashMap(base.properties);
       this.currentSnapshotId = base.currentSnapshotId;
 
-      // copy the snapshot state as-is: when base loads snapshots lazily, carry the supplier over
-      // instead of forcing all snapshots to load. the lock ensures a consistent copy in case a
-      // concurrent load replaces the snapshot state of base
+      // take the snapshot state as-is: when base loads snapshots lazily, carry the supplier over
+      // instead of forcing all snapshots to load. the snapshots are appended to without copying
+      // them, sharing base's index. the lock ensures a consistent state in case a concurrent load
+      // replaces the snapshot state of base
       synchronized (base) {
-        this.snapshots = Lists.newArrayList(base.snapshots);
+        AppendedList<Snapshot> baseSnapshots =
+            AppendedList.of(base.snapshots, base.snapshotsById, Snapshot::snapshotId);
+        this.snapshots = baseSnapshots;
         this.snapshotsSupplier = base.snapshotsSupplier;
         this.snapshotsLoaded = base.snapshotsLoaded;
-        this.snapshotsById = Maps.newHashMap(base.snapshotsById);
+        this.snapshotsById = baseSnapshots.asMap();
         this.refs = Maps.newHashMap(base.refs);
       }
 
@@ -1158,7 +1283,7 @@ public class TableMetadata implements Serializable {
       this.changes = Lists.newArrayList(base.changes);
       this.startingChangeCount = changes.size();
 
-      this.snapshotLog = Lists.newArrayList(base.snapshotLog);
+      this.snapshotLog = AppendedList.of(base.snapshotLog);
       this.previousFileLocation = base.metadataFileLocation;
       this.previousFiles = base.previousFiles;
       this.statisticsFiles = indexStatistics(base.statisticsFiles);
@@ -1422,8 +1547,15 @@ public class TableMetadata implements Serializable {
           lastSequenceNumber);
 
       this.lastSequenceNumber = snapshot.sequenceNumber();
-      snapshots.add(snapshot);
-      snapshotsById.put(snapshot.snapshotId(), snapshot);
+      if (snapshots instanceof AppendedList) {
+        AppendedList<Snapshot> appended = ((AppendedList<Snapshot>) snapshots).plus(snapshot);
+        this.snapshots = appended;
+        this.snapshotsById = appended.asMap();
+      } else {
+        snapshots.add(snapshot);
+        snapshotsById.put(snapshot.snapshotId(), snapshot);
+      }
+
       changes.add(new MetadataUpdate.AddSnapshot(snapshot));
 
       if (formatVersion >= MIN_FORMAT_VERSION_ROW_LINEAGE) {
@@ -1453,6 +1585,7 @@ public class TableMetadata implements Serializable {
         return;
       }
 
+      ownSnapshots();
       List<Snapshot> loadedSnapshots = Lists.newArrayList(snapshotsSupplier.get());
       // ignore snapshots that are not part of this metadata lineage, such as snapshots that were
       // committed concurrently after the base metadata was created
@@ -1531,7 +1664,7 @@ public class TableMetadata implements Serializable {
         // rollback to an existing snapshot will use current timestamp as the time of the change
         long timeOfChange =
             isAddedSnapshot(snapshotId) ? snapshot.timestampMillis() : this.lastUpdatedMillis;
-        snapshotLog.add(new SnapshotLogEntry(timeOfChange, ref.snapshotId()));
+        this.snapshotLog = snapshotLog.plus(new SnapshotLogEntry(timeOfChange, ref.snapshotId()));
       }
 
       refs.put(name, ref);
@@ -1653,6 +1786,7 @@ public class TableMetadata implements Serializable {
      * @return this for method chaining
      */
     private Builder rewriteSnapshotsInternal(Collection<Long> idsToRemove, boolean suppress) {
+      ownSnapshots();
       // idsToRemove may name snapshots that are already gone: a removal applied to newer metadata
       List<Snapshot> retainedSnapshots =
           Lists.newArrayListWithExpectedSize(Math.max(0, snapshots.size() - idsToRemove.size()));
@@ -1822,9 +1956,9 @@ public class TableMetadata implements Serializable {
           ImmutableList.copyOf(sortOrders),
           ImmutableMap.copyOf(properties),
           currentSnapshotId,
-          ImmutableList.copyOf(snapshots),
+          immutable(snapshots),
           snapshotsSupplier,
-          ImmutableList.copyOf(newSnapshotLog),
+          immutable(newSnapshotLog),
           ImmutableList.copyOf(metadataHistory),
           ImmutableMap.copyOf(refs),
           statisticsFiles.values().stream().flatMap(List::stream).collect(Collectors.toList()),
@@ -1833,7 +1967,35 @@ public class TableMetadata implements Serializable {
               .collect(Collectors.toList()),
           nextRowId,
           ImmutableList.copyOf(encryptionKeys),
-          discardChanges ? ImmutableList.of() : ImmutableList.copyOf(changes));
+          discardChanges ? ImmutableList.of() : ImmutableList.copyOf(changes),
+          checkAllSnapshots ? null : base);
+    }
+
+    /**
+     * Builds as {@link #build()} does, but checks and indexes every snapshot and snapshot log
+     * entry, as for metadata without a base, rather than only those the builder appended to the
+     * base's.
+     */
+    @VisibleForTesting
+    TableMetadata buildCheckingAllSnapshots() {
+      this.checkAllSnapshots = true;
+      return build();
+    }
+
+    /**
+     * Copies the snapshots and their index, when they are still the base's and those added to them,
+     * so that the builder can change them otherwise.
+     */
+    private void ownSnapshots() {
+      if (snapshots instanceof AppendedList) {
+        this.snapshots = Lists.newArrayList(snapshots);
+        this.snapshotsById = Maps.newHashMap(snapshotsById);
+      }
+    }
+
+    /** {@code list} if it is an {@link AppendedList}, which no one changes, else a copy. */
+    private static <T> List<T> immutable(List<T> list) {
+      return list instanceof AppendedList ? list : ImmutableList.copyOf(list);
     }
 
     private int addSchemaInternal(Schema schema, int newLastColumnId) {
