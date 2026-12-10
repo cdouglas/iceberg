@@ -179,12 +179,13 @@ class GCSOutputFile extends BaseGCSFile implements AtomicOutputFile {
     // append primitive (no Azure AppendBlob analog, no S3 byte-range append), so the
     // only honest implementation of Strategy.APPEND would be a CAS replace, which is
     // already what Strategy.CAS does. Reject APPEND up front so callers that depend on
-    // append semantics fail loudly instead of silently overwriting the object.
+    // append semantics fail loudly instead of silently overwriting the object. A CREATE is
+    // a CAS conditioned on the object's absence (generation 0).
     Preconditions.checkArgument(
-        howto == Strategy.CAS,
+        howto == Strategy.CAS || howto == Strategy.CREATE,
         "GCS does not support append-mode atomic writes; use Strategy.CAS (got %s)",
         howto);
-    final GCSChecksum checksum = new GCSChecksum();
+    final GCSChecksum checksum = new GCSChecksum(howto);
     try (InputStream in = source.get();
         FileChecksumOutputStream chk =
             new FileChecksumOutputStream(ByteStreams.nullOutputStream(), checksum)) {
@@ -217,16 +218,16 @@ class GCSOutputFile extends BaseGCSFile implements AtomicOutputFile {
               token.contentHeaderString(),
               ((GCSChecksum) token).contentLength()));
     }
+    // A CREATE requires the object's absence, whatever generation the snapshot has seen
+    BlobId pin =
+        ((GCSChecksum) token).strategy() == Strategy.CREATE
+            ? BlobId.of(blobId().getBucket(), blobId().getName(), 0L)
+            : pinnedSnapshot;
     if (zonalWriter != null) {
       return zonalWriter.writeAtomic(
-          blobId(),
-          pinnedSnapshot,
-          token.contentHeaderString(),
-          payload,
-          gcsFileSystem(),
-          metrics());
+          blobId(), pin, token.contentHeaderString(), payload, gcsFileSystem(), metrics());
     }
-    return createAtomic(payload);
+    return createAtomic(payload, pin);
   }
 
   /**
@@ -234,7 +235,7 @@ class GCSOutputFile extends BaseGCSFile implements AtomicOutputFile {
    * precondition. It returns the new object's metadata, generation included, so no second request
    * is needed to pin the result.
    */
-  private InputFile createAtomic(byte[] payload) {
+  private InputFile createAtomic(byte[] payload, BlobId pin) {
     List<BlobTargetOption> options = Lists.newArrayList();
     gcpProperties()
         .encryptionKey()
@@ -244,8 +245,8 @@ class GCSOutputFile extends BaseGCSFile implements AtomicOutputFile {
         .ifPresent(project -> options.add(BlobTargetOption.userProject(project)));
     // The pinned generation drives the precondition: 0 requires that the object not exist,
     // positive pins the captured live generation. Null means no precondition (plain overwrite).
-    if (pinnedSnapshot != null) {
-      options.add(BlobTargetOption.generationMatch(pinnedSnapshot.getGeneration()));
+    if (pin != null) {
+      options.add(BlobTargetOption.generationMatch(pin.getGeneration()));
     }
     try {
       Blob written =
