@@ -38,6 +38,7 @@ public class S3Checksum implements FileChecksum, CAS {
     switch (strategy) {
       case CAS:
       case APPEND:
+      case CREATE:
         this.crc = new CRC32C();
         break;
       default:

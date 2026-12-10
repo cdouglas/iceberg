@@ -193,7 +193,9 @@ public class S3OutputFile extends BaseS3File implements AtomicOutputFile, Native
     final S3Checksum tok = (S3Checksum) token;
     switch (tok.getStrategy()) {
       case CAS:
-        return replaceDestObj(tok, source);
+        return replaceDestObj(tok, source, false);
+      case CREATE:
+        return replaceDestObj(tok, source, true);
       case APPEND:
         return appendDestObj(tok, source);
       default:
@@ -201,7 +203,12 @@ public class S3OutputFile extends BaseS3File implements AtomicOutputFile, Native
     }
   }
 
-  private S3InputFile replaceDestObj(S3Checksum token, Supplier<InputStream> source)
+  /**
+   * One PUT, conditioned on the version the snapshot has seen; a {@code create} (a CREATE) on the
+   * object's absence, whatever the snapshot has seen. An object S3 keeps takes an append (in a
+   * directory bucket) however it was written, so a CREATE is a CAS that asserts absence.
+   */
+  private S3InputFile replaceDestObj(S3Checksum token, Supplier<InputStream> source, boolean create)
       throws IOException {
     try (InputStream src = source.get()) {
       final S3URI location = uri();
@@ -211,10 +218,13 @@ public class S3OutputFile extends BaseS3File implements AtomicOutputFile, Native
               .key(location.key())
               .checksumCRC32C(token.contentHeaderString())
               .contentLength(token.contentLength());
-      // Atomic-write precondition: ifMatch pins a known etag; otherwise ifNoneMatch=* enforces
-      // "object must not exist." A null etag with assertAbsent=false indicates a vanilla overwrite
-      // and applies no precondition.
-      if (etag != null) {
+      // Atomic-write precondition: a CREATE, and a CAS from a snapshot that has seen no version
+      // (assertAbsent), send ifNoneMatch=*: "object must not exist." Otherwise ifMatch pins a known
+      // etag. A null etag with assertAbsent=false indicates a vanilla overwrite and applies no
+      // precondition.
+      if (create) {
+        reqBuilder.ifNoneMatch("*");
+      } else if (etag != null) {
         reqBuilder.ifMatch(etag);
       } else if (assertAbsent) {
         reqBuilder.ifNoneMatch("*");
