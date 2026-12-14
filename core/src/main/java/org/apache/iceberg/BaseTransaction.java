@@ -41,6 +41,7 @@ import org.apache.iceberg.exceptions.CleanableFailure;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
+import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.metrics.LoggingMetricsReporter;
@@ -581,18 +582,35 @@ public class BaseTransaction implements Transaction {
 
   private void applyUpdates(TableOperations underlyingOps) {
     if (base != underlyingOps.refresh()) {
-      // use refreshed the metadata
-      this.base = underlyingOps.current();
-      this.current = underlyingOps.current();
-      for (PendingUpdate update : updates) {
-        // re-commit each update in the chain to apply it and update current
-        try {
-          update.commit();
-        } catch (CommitFailedException e) {
-          // Cannot pass even with retry due to conflicting metadata changes. So, break the
-          // retry-loop.
-          throw new PendingUpdateFailedException(e);
+      try {
+        reapplyUpdates(underlyingOps);
+      } catch (NotFoundException e) {
+        // a file of the table as this retry read it is gone: another writer's drop with purge, or
+        // its expiry's cleanup, may have deleted it since the refresh. Applied again on another
+        // refresh, which finds the table dropped or moved on; a file the table still names is
+        // missing, and its NotFoundException stands
+        if (base == underlyingOps.refresh()) {
+          throw e;
         }
+
+        LOG.info("Applying the transaction again on a refreshed table: a file it read is gone", e);
+        reapplyUpdates(underlyingOps);
+      }
+    }
+  }
+
+  private void reapplyUpdates(TableOperations underlyingOps) {
+    // use refreshed the metadata
+    this.base = underlyingOps.current();
+    this.current = underlyingOps.current();
+    for (PendingUpdate update : updates) {
+      // re-commit each update in the chain to apply it and update current
+      try {
+        update.commit();
+      } catch (CommitFailedException e) {
+        // Cannot pass even with retry due to conflicting metadata changes. So, break the
+        // retry-loop.
+        throw new PendingUpdateFailedException(e);
       }
     }
   }

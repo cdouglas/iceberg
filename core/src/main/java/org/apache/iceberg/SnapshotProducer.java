@@ -54,6 +54,7 @@ import org.apache.iceberg.events.Listeners;
 import org.apache.iceberg.exceptions.CleanableFailure;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
+import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.exceptions.RuntimeIOException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.io.OutputFile;
@@ -578,7 +579,18 @@ abstract class SnapshotProducer<ThisT> implements SnapshotUpdate<ThisT> {
             .countAttempts(commitMetrics().attempts())
             .run(
                 taskOps -> {
-                  Snapshot newSnapshot = apply();
+                  Snapshot newSnapshot;
+                  try {
+                    newSnapshot = apply();
+                  } catch (NotFoundException e) {
+                    // a file of the table as this attempt read it is gone: another writer's drop
+                    // with purge, or its expiry's cleanup, may have deleted it since the refresh.
+                    // Applied again on another refresh, which finds the table dropped or moved on;
+                    // a file the table still names is missing, and its NotFoundException stands
+                    LOG.info("Applying again on a refreshed table: a file it read is gone", e);
+                    newSnapshot = apply();
+                  }
+
                   newSnapshotId.set(newSnapshot.snapshotId());
                   TableMetadata.Builder update = TableMetadata.buildFrom(base);
                   if (base.snapshot(newSnapshot.snapshotId()) != null) {

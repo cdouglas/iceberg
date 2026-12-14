@@ -40,6 +40,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.hadoop.conf.Configuration;
@@ -67,6 +68,7 @@ import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NamespaceNotEmptyException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
+import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.hadoop.HadoopFileIO;
 import org.apache.iceberg.hadoop.Util;
 import org.apache.iceberg.io.InputFile;
@@ -672,10 +674,118 @@ public class TestJdbcCatalog extends CatalogTests<JdbcCatalog> {
   }
 
   /**
+   * A commit reads the table from the catalog (its refresh), then the manifest list of the snapshot
+   * it builds on. A drop with purge that lands between the two deletes the list: the commit must
+   * report the table dropped, not a missing file.
+   */
+  @Test
+  public void testCommitRacingADropWithPurgeFindsTheTableDropped() {
+    AtomicReference<Runnable> beforeListRead = new AtomicReference<>();
+    JdbcCatalog racing = catalogReadingManifestListsAfter(beforeListRead);
+    TableIdentifier tableIdentifier = TableIdentifier.of("db", "table");
+    racing.createTable(tableIdentifier, SCHEMA);
+    racing.loadTable(tableIdentifier).newFastAppend().appendFile(FILE_A).commit();
+    Table table = racing.loadTable(tableIdentifier);
+
+    beforeListRead.set(() -> racing.dropTable(tableIdentifier, true));
+    assertThatThrownBy(() -> table.newAppend().appendFile(FILE_B).commit())
+        .isInstanceOf(NoSuchTableException.class);
+    assertThat(beforeListRead.get()).isNull();
+  }
+
+  /**
+   * Another writer's commit and its expiry of the snapshot a commit read land between the commit's
+   * refresh and its read of that snapshot's manifest list, which the expiry's cleanup deleted: the
+   * commit applies again on the table as it is now.
+   */
+  @Test
+  public void testCommitRacingAnExpiryOfItsParentCommitsOnTheNewHead() {
+    AtomicReference<Runnable> beforeListRead = new AtomicReference<>();
+    JdbcCatalog racing = catalogReadingManifestListsAfter(beforeListRead);
+    TableIdentifier tableIdentifier = TableIdentifier.of("db", "table");
+    racing.createTable(tableIdentifier, SCHEMA);
+    racing.loadTable(tableIdentifier).newFastAppend().appendFile(FILE_A).commit();
+    Table table = racing.loadTable(tableIdentifier);
+    long read = table.currentSnapshot().snapshotId();
+
+    beforeListRead.set(
+        () -> {
+          Table other = racing.loadTable(tableIdentifier);
+          other.newFastAppend().appendFile(FILE_B).commit();
+          other.expireSnapshots().expireSnapshotId(read).commit();
+        });
+    table.newAppend().appendFile(FILE_C).commit();
+    assertThat(beforeListRead.get()).isNull();
+
+    Table loaded = racing.loadTable(tableIdentifier);
+    assertThat(loaded.snapshots()).hasSize(2);
+    assertThat(loaded.snapshot(loaded.currentSnapshot().parentId()).addedDataFiles(loaded.io()))
+        .extracting(DataFile::location)
+        .containsExactly(FILE_B.location());
+    assertThat(loaded.newScan().planFiles()).hasSize(3);
+  }
+
+  /** A manifest list the table still names is gone: the commit fails as missing it, as before. */
+  @Test
+  public void testCommitOnAManifestListTheTableStillNamesFailsAsMissing() {
+    AtomicReference<Runnable> beforeListRead = new AtomicReference<>();
+    JdbcCatalog racing = catalogReadingManifestListsAfter(beforeListRead);
+    TableIdentifier tableIdentifier = TableIdentifier.of("db", "table");
+    racing.createTable(tableIdentifier, SCHEMA);
+    racing.loadTable(tableIdentifier).newFastAppend().appendFile(FILE_A).commit();
+    Table table = racing.loadTable(tableIdentifier);
+    String list = table.currentSnapshot().manifestListLocation();
+
+    beforeListRead.set(() -> table.io().deleteFile(list));
+    assertThatThrownBy(() -> table.newAppend().appendFile(FILE_B).commit())
+        .isInstanceOf(NotFoundException.class)
+        .hasMessageContaining(list);
+    assertThat(beforeListRead.get()).isNull();
+  }
+
+  /**
+   * A table transaction whose commit conflicted applies its changes again on a refresh, reading the
+   * manifest list of the table's new head. A drop with purge that lands between the two deletes it:
+   * the transaction must report the table dropped, not a missing file.
+   */
+  @Test
+  public void testTransactionRetryRacingADropWithPurgeFindsTheTableDropped() {
+    AtomicReference<Runnable> beforeListRead = new AtomicReference<>();
+    JdbcCatalog racing = catalogReadingManifestListsAfter(beforeListRead);
+    TableIdentifier tableIdentifier = TableIdentifier.of("db", "table");
+    racing.createTable(tableIdentifier, SCHEMA);
+    racing.loadTable(tableIdentifier).newFastAppend().appendFile(FILE_A).commit();
+    Transaction transaction = racing.loadTable(tableIdentifier).newTransaction();
+    transaction.newAppend().appendFile(FILE_C).commit();
+    // the transaction's commit conflicts with this one, and applies its append again on it
+    racing.loadTable(tableIdentifier).newFastAppend().appendFile(FILE_B).commit();
+
+    beforeListRead.set(() -> racing.dropTable(tableIdentifier, true));
+    assertThatThrownBy(transaction::commitTransaction).isInstanceOf(NoSuchTableException.class);
+    assertThat(beforeListRead.get()).isNull();
+  }
+
+  /**
    * A catalog whose FileIO runs what {@code beforeMetadataRead} holds before reading a metadata
    * file.
    */
   private JdbcCatalog catalogReadingMetadataAfter(AtomicReference<Runnable> beforeMetadataRead) {
+    return catalogReadingAfter(path -> path.endsWith(".metadata.json"), beforeMetadataRead);
+  }
+
+  /**
+   * A catalog whose FileIO runs what {@code beforeListRead} holds before reading a manifest list.
+   */
+  private JdbcCatalog catalogReadingManifestListsAfter(AtomicReference<Runnable> beforeListRead) {
+    return catalogReadingAfter(path -> path.contains("/snap-"), beforeListRead);
+  }
+
+  /**
+   * A catalog whose FileIO runs what {@code before} holds before reading a file whose path {@code
+   * reads} matches.
+   */
+  private JdbcCatalog catalogReadingAfter(
+      Predicate<String> reads, AtomicReference<Runnable> before) {
     Map<String, String> properties = Maps.newHashMap();
     properties.put(
         CatalogProperties.URI,
@@ -687,10 +797,10 @@ public class TestJdbcCatalog extends CatalogTests<JdbcCatalog> {
                 new HadoopFileIO(conf) {
                   @Override
                   public InputFile newInputFile(String path) {
-                    if (path.endsWith(".metadata.json")) {
-                      Runnable before = beforeMetadataRead.getAndSet(null);
-                      if (before != null) {
-                        before.run();
+                    if (reads.test(path)) {
+                      Runnable running = before.getAndSet(null);
+                      if (running != null) {
+                        running.run();
                       }
                     }
                     return super.newInputFile(path);
