@@ -38,6 +38,7 @@ import org.apache.iceberg.relocated.com.google.common.base.Objects;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
+import org.apache.iceberg.relocated.com.google.common.collect.ImmutableSet;
 import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
@@ -52,6 +53,16 @@ import org.apache.iceberg.util.SerializableSupplier;
 
 /** Metadata for a table. */
 public class TableMetadata implements Serializable {
+  /**
+   * Prefixes of table properties keyed by a column's name, which follow the column through schema
+   * changes: a rename renames them, and a delete drops them.
+   */
+  static final Set<String> COLUMN_PROPERTY_PREFIXES =
+      ImmutableSet.of(
+          TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX,
+          TableProperties.PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX,
+          TableProperties.PARQUET_COLUMN_STATS_ENABLED_PREFIX);
+
   static final long INITIAL_SEQUENCE_NUMBER = 0;
   static final long INVALID_SEQUENCE_NUMBER = -1;
   static final int DEFAULT_TABLE_FORMAT_VERSION = 2;
@@ -840,15 +851,39 @@ public class TableMetadata implements Serializable {
         PropertyUtil.propertyAsInt(
             updatedProperties, TableProperties.FORMAT_VERSION, formatVersion);
 
-    return new Builder(this)
-        .upgradeFormatVersion(newFormatVersion)
-        .removeRef(SnapshotRef.MAIN_BRANCH)
-        .setCurrentSchema(freshSchema, newLastColumnId.get())
-        .setDefaultPartitionSpec(freshSpec)
-        .setDefaultSortOrder(freshSortOrder)
-        .setLocation(newLocation)
-        .setProperties(persistedProperties(updatedProperties))
-        .build();
+    // drop the properties of columns the new schema lacks, as a schema update drops a deleted
+    // column's, so that the metrics config of the replacement names only its own columns
+    Map<String, String> newProperties = persistedProperties(updatedProperties);
+    Set<String> droppedColumnProperties =
+        properties.keySet().stream()
+            .filter(key -> !newProperties.containsKey(key))
+            .filter(key -> namesMissingColumn(key, freshSchema))
+            .collect(Collectors.toSet());
+
+    TableMetadata replacement =
+        new Builder(this)
+            .upgradeFormatVersion(newFormatVersion)
+            .removeRef(SnapshotRef.MAIN_BRANCH)
+            .setCurrentSchema(freshSchema, newLastColumnId.get())
+            .setDefaultPartitionSpec(freshSpec)
+            .setDefaultSortOrder(freshSortOrder)
+            .setLocation(newLocation)
+            .removeProperties(droppedColumnProperties)
+            .setProperties(newProperties)
+            .build();
+
+    // validate the metrics config as a new table's is validated
+    MetricsConfig.validate(replacement.properties(), replacement.schema());
+
+    return replacement;
+  }
+
+  /** Whether {@code key} is a column property of a column {@code schema} does not have. */
+  private static boolean namesMissingColumn(String key, Schema schema) {
+    return COLUMN_PROPERTY_PREFIXES.stream()
+        .anyMatch(
+            prefix ->
+                key.startsWith(prefix) && schema.findField(key.substring(prefix.length())) == null);
   }
 
   public TableMetadata updateLocation(String newLocation) {

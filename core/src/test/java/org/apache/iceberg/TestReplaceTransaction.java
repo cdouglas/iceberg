@@ -34,6 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.iceberg.exceptions.AlreadyExistsException;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
+import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
@@ -580,6 +581,56 @@ public class TestReplaceTransaction extends TestBase {
     assertThat(meta.snapshots()).hasSize(1);
 
     validateSnapshot(null, meta.currentSnapshot(), FILE_A, FILE_B);
+  }
+
+  @TestTemplate
+  public void testReplaceTransactionDropsColumnPropertiesOfDroppedColumns() {
+    table
+        .updateProperties()
+        .set(TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX + "id", "full")
+        .set(TableProperties.PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX + "id", "true")
+        .set(TableProperties.PARQUET_COLUMN_STATS_ENABLED_PREFIX + "id", "true")
+        .set(TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX + "data", "counts")
+        .commit();
+
+    Schema newSchema =
+        new Schema(
+            required(1, "data", Types.StringType.get()),
+            required(2, "other", Types.IntegerType.get()));
+    Transaction replace = TestTables.beginReplace(tableDir, "test", newSchema, unpartitioned());
+    replace.commitTransaction();
+
+    table.refresh();
+    assertThat(table.properties())
+        .doesNotContainKeys(
+            TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX + "id",
+            TableProperties.PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX + "id",
+            TableProperties.PARQUET_COLUMN_STATS_ENABLED_PREFIX + "id")
+        .containsEntry(TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX + "data", "counts");
+
+    // the metrics config names only columns the table has, so property updates still validate
+    table.updateProperties().set("key", "value").commit();
+    assertThat(table.properties()).containsEntry("key", "value");
+  }
+
+  @TestTemplate
+  public void testReplaceTransactionRejectsMetricsModeOfMissingColumn() {
+    Schema newSchema = new Schema(required(1, "data", Types.StringType.get()));
+
+    assertThatThrownBy(
+            () ->
+                TestTables.beginReplace(
+                    tableDir,
+                    "test",
+                    newSchema,
+                    unpartitioned(),
+                    SortOrder.unsorted(),
+                    ImmutableMap.of(
+                        TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX + "id", "full")))
+        .isInstanceOf(ValidationException.class)
+        .hasMessageStartingWith(
+            "Invalid metrics config, could not find column id from table prop "
+                + "write.metadata.metrics.column.id in schema");
   }
 
   private static Schema assignFreshIds(Schema schema) {
