@@ -20,6 +20,7 @@ package org.apache.iceberg;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.assertj.core.api.Assumptions.assumeThat;
 import static org.mockito.ArgumentMatchers.any;
 
@@ -495,6 +496,80 @@ public class TestTransaction extends TestBase {
     // two commits by another writer, the second an equality delete in FILE_B's partition: the
     // retry's append comes after it, so the delete does not apply to FILE_B
     table.newAppend().appendFile(FILE_D).commit();
+    table.newRowDelta().addDeletes(FILE_B_EQUALITY_DELETES).commit();
+
+    txn.commitTransaction();
+
+    assertThat(table.newScan().planFiles())
+        .filteredOn(task -> task.file().location().equals(FILE_B.location()))
+        .singleElement()
+        .satisfies(task -> assertThat(task.deletes()).isEmpty());
+  }
+
+  @TestTemplate
+  public void testTransactionRetryMergesItsEarlierCommitsAtTheirSequenceNumbers()
+      throws IOException {
+    assumeThat(formatVersion).isGreaterThanOrEqualTo(2);
+    table.updateProperties().set(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2").commit();
+    table.newFastAppend().appendFile(FILE_A).commit();
+    Snapshot appendA = table.currentSnapshot();
+
+    Transaction txn = table.newTransaction();
+    txn.newFastAppend().appendFile(FILE_B).commit();
+    // FILE_D is not in the table: the delete only merges the table's manifest and the append's
+    txn.newDelete().deleteFile(FILE_D).commit();
+
+    // cause the transaction commit to retry, at sequence numbers one higher, with a commit that
+    // adds only deletes, so that the retry merges the same manifests, and on v3 gives the append
+    // the same first row id
+    table.newRowDelta().addDeletes(FILE_A_EQUALITY_DELETES).commit();
+
+    txn.commitTransaction();
+
+    Snapshot delete = table.currentSnapshot();
+    Snapshot appendB = table.snapshot(delete.parentId());
+    assertThat(appendB.sequenceNumber()).isEqualTo(appendA.sequenceNumber() + 2);
+    ManifestFile merged = Iterables.getOnlyElement(delete.dataManifests(table.io()));
+    List<ManifestEntry<DataFile>> entries;
+    try (ManifestReader<DataFile> reader = ManifestFiles.read(merged, table.io(), table.specs())) {
+      entries = Lists.newArrayList(Iterables.transform(reader.entries(), ManifestEntry::copy));
+    }
+
+    assertThat(entries)
+        .extracting(
+            entry -> entry.file().location(),
+            ManifestEntry::status,
+            ManifestEntry::dataSequenceNumber,
+            ManifestEntry::fileSequenceNumber)
+        .containsExactly(
+            tuple(
+                FILE_B.location(),
+                Status.EXISTING,
+                appendB.sequenceNumber(),
+                appendB.sequenceNumber()),
+            tuple(
+                FILE_A.location(),
+                Status.EXISTING,
+                appendA.sequenceNumber(),
+                appendA.sequenceNumber()));
+  }
+
+  @TestTemplate
+  public void testTransactionRetryMergeKeepsItsRowsFromDeletesCommittedBetweenItsAttempts() {
+    assumeThat(formatVersion).isGreaterThanOrEqualTo(2);
+    table.updateProperties().set(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2").commit();
+    table.newFastAppend().appendFile(FILE_A).commit();
+
+    Transaction txn = table.newTransaction();
+    txn.newFastAppend().appendFile(FILE_B).commit();
+    // FILE_D is not in the table: the delete only merges the table's manifest and the append's
+    txn.newDelete().deleteFile(FILE_D).commit();
+
+    // two commits by another writer that add only deletes, so the retry merges the same data
+    // manifests, and on v3 gives the append the same first row id; the second is an equality
+    // delete in FILE_B's partition, which the retry's append comes after, so the delete does not
+    // apply to FILE_B
+    table.newRowDelta().addDeletes(FILE_A_EQUALITY_DELETES).commit();
     table.newRowDelta().addDeletes(FILE_B_EQUALITY_DELETES).commit();
 
     txn.commitTransaction();
