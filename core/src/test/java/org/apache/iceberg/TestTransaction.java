@@ -506,6 +506,64 @@ public class TestTransaction extends TestBase {
   }
 
   @TestTemplate
+  public void testTransactionRetryMergesItsEarlierCommitsAtTheirSequenceNumbers() {
+    assumeThat(formatVersion).isGreaterThanOrEqualTo(2);
+    table.updateProperties().set(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2").commit();
+    table.newFastAppend().appendFile(FILE_A).commit();
+    Snapshot appendA = table.currentSnapshot();
+
+    Transaction txn = table.newTransaction();
+    txn.newFastAppend().appendFile(FILE_B).commit();
+    // FILE_D is not in the table: the delete only merges the table's manifest and the append's
+    txn.newDelete().deleteFile(FILE_D).commit();
+
+    // cause the transaction commit to retry, at sequence numbers one higher, with a commit to
+    // another branch, so that the retry merges the same manifests
+    table.manageSnapshots().createBranch("audit", appendA.snapshotId()).commit();
+    table.newFastAppend().appendFile(FILE_D).toBranch("audit").commit();
+
+    txn.commitTransaction();
+
+    Snapshot delete = table.currentSnapshot();
+    Snapshot appendB = table.snapshot(delete.parentId());
+    assertThat(appendB.sequenceNumber()).isEqualTo(appendA.sequenceNumber() + 2);
+    validateManifest(
+        Iterables.getOnlyElement(delete.dataManifests(table.io())),
+        dataSeqs(appendB.sequenceNumber(), appendA.sequenceNumber()),
+        fileSeqs(appendB.sequenceNumber(), appendA.sequenceNumber()),
+        ids(appendB.snapshotId(), appendA.snapshotId()),
+        files(FILE_B, FILE_A),
+        statuses(Status.EXISTING, Status.EXISTING));
+  }
+
+  @TestTemplate
+  public void testTransactionRetryMergeKeepsItsRowsFromDeletesCommittedBetweenItsAttempts() {
+    assumeThat(formatVersion).isGreaterThanOrEqualTo(2);
+    table.updateProperties().set(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2").commit();
+    table.newFastAppend().appendFile(FILE_A).commit();
+    long appendA = table.currentSnapshot().snapshotId();
+
+    Transaction txn = table.newTransaction();
+    txn.newFastAppend().appendFile(FILE_B).commit();
+    // FILE_D is not in the table: the delete only merges the table's manifest and the append's
+    txn.newDelete().deleteFile(FILE_D).commit();
+
+    // two commits by another writer that leave main's data manifests as they were, so the retry
+    // merges the same manifests; the second is an equality delete in FILE_B's partition, which
+    // the retry's append comes after, so the delete does not apply to FILE_B
+    table.manageSnapshots().createBranch("audit", appendA).commit();
+    table.newFastAppend().appendFile(FILE_D).toBranch("audit").commit();
+    table.newRowDelta().addDeletes(FILE_B_EQUALITY_DELETES).commit();
+
+    txn.commitTransaction();
+
+    assertThat(table.newScan().planFiles())
+        .filteredOn(task -> task.file().location().equals(FILE_B.location()))
+        .singleElement()
+        .satisfies(task -> assertThat(task.deletes()).isEmpty());
+  }
+
+  @TestTemplate
   public void testTransactionRetryCountsTheManifestsItsMergeReplaced() {
     table.updateProperties().set(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2").commit();
     table.newFastAppend().appendFile(FILE_A).commit();

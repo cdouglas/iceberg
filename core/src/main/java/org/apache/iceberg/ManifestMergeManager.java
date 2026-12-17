@@ -28,7 +28,6 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 import org.apache.iceberg.ManifestEntry.Status;
 import org.apache.iceberg.exceptions.RuntimeIOException;
 import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
@@ -49,8 +48,10 @@ abstract class ManifestMergeManager<F extends ContentFile<F>> {
   // manifests the last merge replaced: those of earlier snapshots in the bins it merged, whether it
   // wrote the merged manifest or reused one an earlier attempt wrote
   private final AtomicInteger replacedManifestsCount = new AtomicInteger(0);
-  // cache merge results to reuse when retrying, with the first row ids of the merged manifests: a
-  // commit to a v3 table may assign one to a manifest that an earlier attempt merged without one
+  // cache merge results to reuse when retrying, with what a commit assigns each manifest of the bin
+  // (assigned): a retried commit may carry a manifest under its path with other numbers, a first
+  // row id a commit to a v3 table gave a manifest that an earlier attempt merged without one, or
+  // the sequence numbers that a retried transaction gives a manifest an earlier commit of it wrote
   private final Map<List<ManifestFile>, Pair<List<Long>, ManifestFile>> mergedManifests =
       Maps.newConcurrentMap();
 
@@ -136,17 +137,25 @@ abstract class ManifestMergeManager<F extends ContentFile<F>> {
     Pair<List<Long>, ManifestFile> cached = mergedManifests.get(bin);
     if (cached == null) {
       return null;
-    } else if (cached.first().equals(firstRowIds(bin))) {
+    } else if (cached.first().equals(assigned(bin))) {
       return cached.second();
     }
 
-    // merged before another commit assigned a first row id to a manifest in the bin
+    // merged before a commit assigned other numbers to a manifest in the bin
     uncache(bin, cached.second());
     return null;
   }
 
-  private static List<Long> firstRowIds(List<ManifestFile> bin) {
-    return bin.stream().map(ManifestFile::firstRowId).collect(Collectors.toList());
+  /** The numbers a commit assigns each manifest of a bin, which a merged copy of it carries. */
+  private static List<Long> assigned(List<ManifestFile> bin) {
+    List<Long> assigned = Lists.newArrayListWithCapacity(3 * bin.size());
+    for (ManifestFile manifest : bin) {
+      assigned.add(manifest.firstRowId());
+      assigned.add(manifest.sequenceNumber());
+      assigned.add(manifest.minSequenceNumber());
+    }
+
+    return assigned;
   }
 
   private ListMultimap<Integer, ManifestFile> groupBySpec(
@@ -252,7 +261,7 @@ abstract class ManifestMergeManager<F extends ContentFile<F>> {
     ManifestFile manifest = writer.toManifestFile();
 
     // cache the merged manifest to reuse when retrying
-    mergedManifests.put(bin, Pair.of(firstRowIds(bin), manifest));
+    mergedManifests.put(bin, Pair.of(assigned(bin), manifest));
 
     return manifest;
   }
