@@ -1087,6 +1087,42 @@ public abstract class CatalogTransactionTests<
     assertThat(snapshots(A)).isEqualTo(3);
   }
 
+  /**
+   * A table the transaction loaded before writing to it reads what the transaction staged since, as
+   * a load after the write does and as an Iceberg transaction's table does: its current snapshot is
+   * the staged one, a scan plans the transaction's own files, and an overwrite validated from the
+   * snapshot the table reads finds no conflict in them.
+   */
+  @ParameterizedTest
+  @EnumSource(CatalogTransaction.IsolationLevel.class)
+  public void aTableLoadedBeforeTheTransactionWroteToItReadsTheWrites(
+      CatalogTransaction.IsolationLevel isolationLevel) {
+    createIdentityTables();
+    CatalogTransaction catalogTx = begin(isolationLevel);
+    Table loaded = catalogTx.asCatalog().loadTable(A);
+    loaded.newFastAppend().appendFile(idFile("a-2", 2)).commit();
+
+    assertThat(loaded.currentSnapshot().snapshotId())
+        .isEqualTo(catalogTx.asCatalog().loadTable(A).currentSnapshot().snapshotId());
+    assertThat(loaded.snapshots()).hasSize(2);
+    assertThat(loaded.newScan().planFiles()).hasSize(2);
+
+    loaded
+        .newOverwrite()
+        .overwriteByRowFilter(Expressions.equal("id", 2))
+        .addFile(idFile("a-3", 2))
+        .validateFromSnapshot(loaded.currentSnapshot().snapshotId())
+        .conflictDetectionFilter(Expressions.equal("id", 2))
+        .validateNoConflictingData()
+        .commit();
+    catalogTx.commitTransaction();
+
+    assertThat(snapshots(A)).isEqualTo(3);
+    assertThat(catalog().loadTable(A).newScan().planFiles())
+        .extracting(task -> task.file().location())
+        .containsExactlyInAnyOrder("/path/to/data-a-1.parquet", "/path/to/data-a-3.parquet");
+  }
+
   @Test
   public void readOnlyTxWithSerializableCommitsWhenItsReadsHold() {
     createIdentityTables();
