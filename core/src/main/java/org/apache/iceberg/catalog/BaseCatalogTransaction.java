@@ -70,6 +70,7 @@ import org.apache.iceberg.UpdatePartitionStatistics;
 import org.apache.iceberg.UpdateProperties;
 import org.apache.iceberg.UpdateSchema;
 import org.apache.iceberg.UpdateStatistics;
+import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.exceptions.AlreadyExistsException;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
@@ -80,6 +81,7 @@ import org.apache.iceberg.exceptions.NoSuchViewException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.metrics.MetricsReporter;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
@@ -1333,11 +1335,84 @@ public class BaseCatalogTransaction implements CatalogTransaction {
   }
 
   /** A table of this transaction: its updates are staged in the transaction. */
+  /**
+   * The operations of a table of this transaction as the transaction holds it now: the version it
+   * loaded until the transaction stages an update of it, then its staging transaction's. So a table
+   * loaded before the transaction's first update of it reads what the transaction staged since, as
+   * a table loaded after does, and as an Iceberg transaction's table does.
+   */
+  private static class HeldOperations implements TableOperations {
+    private final Entry entry;
+
+    private HeldOperations(Entry entry) {
+      this.entry = entry;
+    }
+
+    private TableOperations ops() {
+      return opsFromTable(entry.table());
+    }
+
+    @Override
+    public TableMetadata current() {
+      return ops().current();
+    }
+
+    @Override
+    public TableMetadata refresh() {
+      return ops().refresh();
+    }
+
+    @Override
+    public boolean canStageOnCurrent() {
+      return ops().canStageOnCurrent();
+    }
+
+    @Override
+    public void commit(TableMetadata base, TableMetadata metadata) {
+      ops().commit(base, metadata);
+    }
+
+    @Override
+    public FileIO io() {
+      return ops().io();
+    }
+
+    @Override
+    public EncryptionManager encryption() {
+      return ops().encryption();
+    }
+
+    @Override
+    public String metadataFileLocation(String fileName) {
+      return ops().metadataFileLocation(fileName);
+    }
+
+    @Override
+    public LocationProvider locationProvider() {
+      return ops().locationProvider();
+    }
+
+    @Override
+    public TableOperations temp(TableMetadata uncommittedMetadata) {
+      return ops().temp(uncommittedMetadata);
+    }
+
+    @Override
+    public long newSnapshotId() {
+      return ops().newSnapshotId();
+    }
+
+    @Override
+    public boolean requireStrictCleanup() {
+      return ops().requireStrictCleanup();
+    }
+  }
+
   private class TransactionalTable extends BaseTable {
     private final Entry entry;
 
     private TransactionalTable(Entry entry) {
-      super(opsFromTable(entry.table()), entry.table().name());
+      super(new HeldOperations(entry), entry.table().name());
       this.entry = entry;
     }
 
