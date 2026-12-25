@@ -41,6 +41,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.ValidationException;
@@ -397,7 +398,7 @@ class RemoveSnapshots implements ExpireSnapshots {
 
     if (CleanupLevel.NONE != cleanupLevel && !base.snapshots().isEmpty()) {
       if (!cleanUpAfterTransaction) {
-        cleanExpiredSnapshots();
+        cleanExpiredSnapshots(ops::refresh);
       } else if (Boolean.TRUE.equals(incrementalCleanup)) {
         // fail now, as an expiry outside a transaction does, rather than once it has committed
         validateCleanupCanBeIncremental(ops.current());
@@ -406,9 +407,10 @@ class RemoveSnapshots implements ExpireSnapshots {
   }
 
   /**
-   * Defers the cleanup of expired files to {@link #cleanUpAfterTransaction()}. A transaction
-   * commits its expiry when the transaction commits, which may fail, and a retry may remove other
-   * snapshots: until then, the files of the snapshots this expiry removes are still committed.
+   * Defers the cleanup of expired files to {@link #cleanUpAfterTransaction(Supplier)}. A
+   * transaction commits its expiry when the transaction commits, which may fail, and a retry may
+   * remove other snapshots: until then, the files of the snapshots this expiry removes are still
+   * committed.
    */
   RemoveSnapshots cleanUpOnceTransactionCommits() {
     this.cleanUpAfterTransaction = true;
@@ -417,13 +419,17 @@ class RemoveSnapshots implements ExpireSnapshots {
 
   /**
    * Cleans up the files of the snapshots this expiry removed, once the transaction it is part of
-   * has committed. {@code ops} is the transaction's, whose metadata is then what it committed.
+   * has committed, against the table as {@code committed} reads it back. That is the table's, not
+   * the transaction's metadata ({@code ops}): a catalog may commit the transaction onto a newer
+   * version of the table than the one it staged on (a REST server applies its updates to the table
+   * as it is then), whose snapshots since may reach the files of a snapshot this expiry removed, as
+   * another writer's cherry-pick of it or commit to a branch from it does.
    */
-  void cleanUpAfterTransaction() {
+  void cleanUpAfterTransaction(Supplier<TableMetadata> committed) {
     if (cleanUpAfterTransaction
         && CleanupLevel.NONE != cleanupLevel
         && !base.snapshots().isEmpty()) {
-      cleanExpiredSnapshots();
+      cleanExpiredSnapshots(committed);
     }
   }
 
@@ -432,12 +438,13 @@ class RemoveSnapshots implements ExpireSnapshots {
     return this;
   }
 
-  private void cleanExpiredSnapshots() {
+  // readBack reads the table as it is now that the expiry has committed
+  private void cleanExpiredSnapshots(Supplier<TableMetadata> readBack) {
     // The expiry has committed: a cleanup that cannot run leaves files behind, and the expiry
     // stands
     TableMetadata current;
     try {
-      current = ops.refresh();
+      current = readBack.get();
       // A table read back lazily (a REST catalog's refs mode) reads the snapshots its refs do not
       // name when asked: read them here, where a failure skips the cleanup as a failed refresh does
       current.snapshots();

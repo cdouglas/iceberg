@@ -33,6 +33,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import org.apache.iceberg.encryption.EncryptionManager;
@@ -48,6 +49,7 @@ import org.apache.iceberg.metrics.LoggingMetricsReporter;
 import org.apache.iceberg.metrics.MetricsReporter;
 import org.apache.iceberg.relocated.com.google.common.annotations.VisibleForTesting;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
+import org.apache.iceberg.relocated.com.google.common.base.Suppliers;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
 import org.apache.iceberg.util.PropertyUtil;
@@ -246,7 +248,7 @@ public class BaseTransaction implements Transaction {
 
   @Override
   public ExpireSnapshots expireSnapshots() {
-    // its files are cleaned up once the transaction commits, from what it committed
+    // its files are cleaned up once the transaction commits, against the table it committed into
     return appendUpdate(new RemoveSnapshots(transactionOps).cleanUpOnceTransactionCommits());
   }
 
@@ -544,12 +546,14 @@ public class BaseTransaction implements Transaction {
   }
 
   // the files of the snapshots that the transaction's expiries removed, now that it has committed
-  // their removal
+  // their removal: against the table as it is now, read once, which the catalog may have committed
+  // the transaction onto a newer version of than the transaction's
   private void cleanUpExpiredSnapshots() {
+    Supplier<TableMetadata> committed = Suppliers.memoize(ops::refresh);
     for (PendingUpdate update : updates) {
       if (update instanceof RemoveSnapshots) {
         try {
-          ((RemoveSnapshots) update).cleanUpAfterTransaction();
+          ((RemoveSnapshots) update).cleanUpAfterTransaction(committed);
         } catch (RuntimeException e) {
           LOG.warn("Failed to clean up the files of expired snapshots", e);
         }
