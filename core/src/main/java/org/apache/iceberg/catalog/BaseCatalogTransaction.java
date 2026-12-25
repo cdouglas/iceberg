@@ -84,6 +84,7 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.metrics.MetricsReporter;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
+import org.apache.iceberg.relocated.com.google.common.base.Suppliers;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableSet;
@@ -295,19 +296,26 @@ public class BaseCatalogTransaction implements CatalogTransaction {
    * committed their removal: an expiry staged on a table of the transaction, or in a transaction
    * nested in it, only stages (a nested transaction's commit stages here), so its cleanup waits for
    * this commit, and runs not at all if this one fails or is abandoned. Not for a table the
-   * transaction dropped, whose purge, if any, is the catalog's. A cleanup that cannot run is logged
-   * and leaves files behind: the commit stands.
+   * transaction dropped, whose purge, if any, is the catalog's. Each cleans up against the table as
+   * the origin holds it now, under its name now, read once for all of a table's expiries: not as
+   * the transaction staged it, since the catalog may have committed the transaction onto a newer
+   * version of the table (a REST server applies its updates to the table as it is then), whose
+   * snapshots since may reach the files of a snapshot an expiry removed. A cleanup that cannot run
+   * is logged and leaves files behind: the commit stands.
    */
   private void cleanUpExpiredSnapshots() {
     for (Entry entry : entries) {
       if (entry.dropped) {
         continue;
       }
+      TableIdentifier name = entry.name;
+      Supplier<TableMetadata> committed =
+          Suppliers.memoize(() -> opsFromTable(origin.loadTable(name)).current());
       for (Transaction nested : entry.nested) {
-        ((BaseTransaction) nested).cleanUpExpiredSnapshotsOnceCommitted();
+        ((BaseTransaction) nested).cleanUpExpiredSnapshotsOnceCommitted(committed);
       }
       if (entry.tx != null) {
-        ((BaseTransaction) entry.tx).cleanUpExpiredSnapshotsOnceCommitted();
+        ((BaseTransaction) entry.tx).cleanUpExpiredSnapshotsOnceCommitted(committed);
       }
     }
   }

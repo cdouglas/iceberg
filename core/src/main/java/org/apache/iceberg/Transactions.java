@@ -97,7 +97,9 @@ public final class Transactions {
   /**
    * A transaction that starts from {@code start} and commits into {@code ops}, those of another
    * transaction that has yet to commit: the files of the snapshots its expiries remove are left
-   * until {@link BaseTransaction#cleanUpExpiredSnapshotsOnceCommitted()}, once that one has.
+   * until {@link
+   * BaseTransaction#cleanUpExpiredSnapshotsOnceCommitted(java.util.function.Supplier)}, once that
+   * one has.
    */
   public static Transaction newNestedTransaction(
       String tableName, TableOperations ops, TableMetadata start) {

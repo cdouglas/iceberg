@@ -41,6 +41,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.Transaction;
+import org.apache.iceberg.catalog.CatalogTransaction;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SessionCatalog;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -50,7 +51,8 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * A transaction's expiry cleans up, once the transaction commits, against the table the catalog
@@ -58,7 +60,9 @@ import org.junit.jupiter.api.Test;
  * to the table as it is when the request arrives: a {@code remove-snapshots} update carries no
  * requirement on the table's other snapshots, so it lands after another writer's commit that the
  * transaction never read. When that commit reaches the files of the snapshot the expiry removed, a
- * cleanup against the transaction's metadata deletes files the table holds.
+ * cleanup against the transaction's metadata deletes files the table holds. So for an expiry in a
+ * catalog transaction, on a table of it or in a transaction nested in one, whose metadata is what
+ * the catalog transaction staged.
  *
  * <p>History: S1 appends a; S2, staged (on no branch), appends s; S3 appends b. Writer Y's
  * transaction expires S2; writer X commits on S2's files just before Y's commit arrives.
@@ -73,7 +77,7 @@ class TestTransactionExpiryCleanup {
   private InMemoryCatalog backend;
   private RESTCatalog rest;
 
-  /** Run on the server, once, just before it applies the next table update. */
+  /** Run on the server, once, just before it applies the next table update or transaction. */
   private final AtomicReference<Runnable> beforeUpdate = new AtomicReference<>();
 
   private long s2;
@@ -95,7 +99,7 @@ class TestTransactionExpiryCleanup {
               HTTPRequest httpRequest,
               Class<T> responseType,
               Consumer<Map<String, String>> responseHeaders) {
-            if (route == Route.UPDATE_TABLE) {
+            if (route == Route.UPDATE_TABLE || route == Route.COMMIT_TRANSACTION) {
               Runnable race = beforeUpdate.getAndSet(null);
               if (race != null) {
                 race.run();
@@ -161,17 +165,42 @@ class TestTransactionExpiryCleanup {
     }
   }
 
-  private void expireS2InATransaction() {
-    Transaction txn = rest.loadTable(ID).newTransaction();
-    txn.expireSnapshots().expireSnapshotId(s2).commit();
-    txn.commitTransaction();
+  /** The transaction Y expires S2 in. */
+  enum Expiring {
+    TABLE_TRANSACTION,
+    /** On a table of a catalog transaction. */
+    CATALOG_TRANSACTION,
+    /** In a table's transaction nested in a catalog transaction. */
+    NESTED_TRANSACTION;
+
+    void expire(RESTCatalog catalog, long snapshotId) {
+      if (this == TABLE_TRANSACTION) {
+        Transaction txn = catalog.loadTable(ID).newTransaction();
+        txn.expireSnapshots().expireSnapshotId(snapshotId).commit();
+        txn.commitTransaction();
+        return;
+      }
+
+      CatalogTransaction catalogTx =
+          catalog.createTransaction(CatalogTransaction.IsolationLevel.SNAPSHOT);
+      Table table = catalogTx.asCatalog().loadTable(ID);
+      if (this == NESTED_TRANSACTION) {
+        Transaction nested = table.newTransaction();
+        nested.expireSnapshots().expireSnapshotId(snapshotId).commit();
+        nested.commitTransaction();
+      } else {
+        table.expireSnapshots().expireSnapshotId(snapshotId).commit();
+      }
+      catalogTx.commitTransaction();
+    }
   }
 
-  @Test
-  void keepsTheFilesOfASnapshotCherryPickedMeanwhile() {
+  @ParameterizedTest
+  @EnumSource(Expiring.class)
+  void keepsTheFilesOfASnapshotCherryPickedMeanwhile(Expiring expiring) {
     beforeUpdate.set(() -> backend.loadTable(ID).manageSnapshots().cherrypick(s2).commit());
 
-    expireS2InATransaction();
+    expiring.expire(rest, s2);
 
     assertThat(beforeUpdate.get()).as("X raced Y").isNull();
     Table now = backend.loadTable(ID);
@@ -181,8 +210,9 @@ class TestTransactionExpiryCleanup {
     assertThat(io.fileExists(fileS)).as("s, live on main").isTrue();
   }
 
-  @Test
-  void keepsTheFilesOfABranchCommittedOnTheSnapshotMeanwhile() {
+  @ParameterizedTest
+  @EnumSource(Expiring.class)
+  void keepsTheFilesOfABranchCommittedOnTheSnapshotMeanwhile(Expiring expiring) {
     beforeUpdate.set(
         () -> {
           Table table = backend.loadTable(ID);
@@ -190,7 +220,7 @@ class TestTransactionExpiryCleanup {
           table.newFastAppend().appendFile(dataFile("c")).toBranch("br").commit();
         });
 
-    expireS2InATransaction();
+    expiring.expire(rest, s2);
 
     assertThat(beforeUpdate.get()).as("X raced Y").isNull();
     Table now = backend.loadTable(ID);

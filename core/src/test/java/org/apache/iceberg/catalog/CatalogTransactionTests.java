@@ -1805,6 +1805,59 @@ public abstract class CatalogTransactionTests<
     assertThat(deleted).contains(idFile("a-1", 1).location());
   }
 
+  @ParameterizedTest
+  @EnumSource(CatalogTransaction.IsolationLevel.class)
+  public void anExpiryOfATableTheTransactionRenamesDeletesFilesOnceItCommits(
+      CatalogTransaction.IsolationLevel isolationLevel) {
+    assumeThat(supportsCatalogChanges()).isTrue();
+    long first = historyWithADeletedFile()[0];
+    // a fourth snapshot deletes a-2: the third's manifest of it is then the third's alone
+    long third = catalog().loadTable(A).currentSnapshot().snapshotId();
+    catalog().loadTable(A).newDelete().deleteFile(idFile("a-2", 2)).commit();
+    java.util.Set<String> deleted = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    TableIdentifier renamed = TableIdentifier.of("ns", "c");
+    Table before = catalog().loadTable(A);
+
+    // one expiry nested, one on the table: each reads the table back under its new name
+    CatalogTransaction catalogTx = begin(isolationLevel);
+    Transaction nested = catalogTx.asCatalog().loadTable(A).newTransaction();
+    nested.expireSnapshots().expireSnapshotId(first).deleteWith(deleted::add).commit();
+    nested.commitTransaction();
+    catalogTx
+        .asCatalog()
+        .loadTable(A)
+        .expireSnapshots()
+        .expireSnapshotId(third)
+        .deleteWith(deleted::add)
+        .commit();
+    catalogTx.asCatalog().renameTable(A, renamed);
+    catalogTx.commitTransaction();
+
+    // each deleted the metadata files that only its snapshot reached
+    Table after = catalog().loadTable(renamed);
+    assertThat(snapshots(renamed)).isEqualTo(2);
+    java.util.Set<String> kept = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    after.snapshots().forEach(snapshot -> kept.addAll(metadataFiles(after, snapshot)));
+    for (long expired : new long[] {first, third}) {
+      java.util.Set<String> own = metadataFiles(before, before.snapshot(expired));
+      own.removeAll(kept);
+      assertThat(own).as("the files only snapshot %s reached", expired).isNotEmpty();
+      assertThat(deleted).containsAll(own);
+    }
+  }
+
+  /**
+   * The manifest list of {@code snapshot}, where the table keeps one as a file, and its manifests.
+   */
+  private static java.util.Set<String> metadataFiles(Table table, Snapshot snapshot) {
+    java.util.Set<String> files = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    if (snapshot.manifestListLocation() != null) {
+      files.add(snapshot.manifestListLocation());
+    }
+    snapshot.allManifests(table.io()).forEach(manifest -> files.add(manifest.path()));
+    return files;
+  }
+
   /** View {@code identifier} over the tables, as {@code sql} selects. */
   private View createView(TableIdentifier identifier, String sql) {
     return ((ViewCatalog) catalog())

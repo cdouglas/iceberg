@@ -564,8 +564,8 @@ public class BaseTransaction implements Transaction {
 
   /**
    * Defers the cleanup of the files of the snapshots this transaction's expiries remove to {@link
-   * #cleanUpExpiredSnapshotsOnceCommitted()}: for a transaction whose commit only stages its
-   * changes in another that has yet to commit.
+   * #cleanUpExpiredSnapshotsOnceCommitted(Supplier)}: for a transaction whose commit only stages
+   * its changes in another that has yet to commit.
    */
   void deferExpiryCleanup() {
     this.expiryCleanupDeferred = true;
@@ -574,17 +574,23 @@ public class BaseTransaction implements Transaction {
   /**
    * Cleans up the files of the snapshots this transaction's expiries removed, once what it holds
    * has been committed by whatever commits it: a catalog transaction, for a table transaction it
-   * stages or one nested in it. A cleanup that cannot run leaves files behind and is logged.
+   * stages or one nested in it. {@code committed} reads the table back as that commit left it,
+   * which this transaction's operations need not (a nested transaction's read what its catalog
+   * transaction staged, and a table the catalog transaction renamed is gone from its old name). A
+   * cleanup that cannot run leaves files behind and is logged.
    */
-  public void cleanUpExpiredSnapshotsOnceCommitted() {
-    cleanUpExpiredSnapshots();
+  public void cleanUpExpiredSnapshotsOnceCommitted(Supplier<TableMetadata> committed) {
+    cleanUpExpiredSnapshots(committed);
+  }
+
+  private void cleanUpExpiredSnapshots() {
+    cleanUpExpiredSnapshots(Suppliers.memoize(ops::refresh));
   }
 
   // the files of the snapshots that the transaction's expiries removed, now that it has committed
-  // their removal: against the table as it is now, read once, which the catalog may have committed
-  // the transaction onto a newer version of than the transaction's
-  private void cleanUpExpiredSnapshots() {
-    Supplier<TableMetadata> committed = Suppliers.memoize(ops::refresh);
+  // their removal: against the table as committed reads it now, read once, which the catalog may
+  // have committed the transaction onto a newer version of than the transaction's
+  private void cleanUpExpiredSnapshots(Supplier<TableMetadata> committed) {
     for (PendingUpdate update : updates) {
       if (update instanceof RemoveSnapshots) {
         try {
